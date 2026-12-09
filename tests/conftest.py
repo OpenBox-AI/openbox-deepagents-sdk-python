@@ -31,5 +31,7 @@ def make_middleware(fake_core):
         return mw
 
     yield make
-    for mw in built:
-        mw._core_runtime.close()  # uninstall the process-wide instrumentation
+    # Middlewares share the process's hook runtime: close it once, which
+    # uninstalls the process-wide instrumentation.
+    for runtime in {id(mw._core_runtime): mw._core_runtime for mw in built}.values():
+        runtime.close()

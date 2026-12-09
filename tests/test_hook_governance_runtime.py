@@ -228,3 +228,35 @@ def test_http_call_offloaded_with_run_in_executor_is_governed(fake_core, make_mi
         _run(agent, "async")
 
     assert hits == []
+
+
+def test_a_second_middleware_does_not_disarm_the_first(fake_core, make_middleware, target):
+    """Pre-existing: each middleware armed its own hook runtime, and the base
+    SDK keeps one per process, so building a second one silently disarmed the
+    first one's hooks."""
+    url, hits = target
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "no egress"} if e.get("hook_trigger")
+        else {"verdict": "allow"}
+    )
+    fetch = _fetch_tools(url)["async"]
+    first = make_middleware()
+    agent = create_agent(tool_call_then_answer(fetch.name, {"path": "/forbidden"}),
+                         tools=[fetch], middleware=[first])
+    second = make_middleware()  # another agent, a per-request factory, ...
+
+    with pytest.raises(GovernanceBlockedError):
+        _run(agent, "async")
+
+    assert hits == []
+    assert second._core_runtime is first._core_runtime
+
+
+def test_a_middleware_that_cannot_share_the_hook_runtime_is_refused(fake_core, make_middleware):
+    """Its hooks would be evaluated with the other middleware's settings."""
+    from openbox_langgraph.errors import OpenBoxConfigError
+
+    make_middleware(on_api_error="fail_open")
+
+    with pytest.raises(OpenBoxConfigError, match="already armed"):
+        make_middleware(on_api_error="fail_closed")

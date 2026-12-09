@@ -21,6 +21,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import logging
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
@@ -31,9 +32,11 @@ from langchain.agents.middleware.types import (
     PrivateStateAttr,
 )
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from openbox_core.instrumentation.shared import get_hook_runtime
 from openbox_langgraph.client import GovernanceClient
 from openbox_langgraph.config import GovernanceConfig, get_global_config, merge_config
 from openbox_langgraph.core_runtime import create_core_runtime
+from openbox_langgraph.errors import OpenBoxConfigError
 
 from openbox_deepagent.middleware_hooks import SYNC_BRIDGE
 
@@ -79,6 +82,57 @@ class OpenBoxTurnState(AgentState):
     """
 
     openbox_turn: NotRequired[Annotated[dict[str, Any], PrivateStateAttr]]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# The process's hook runtime
+# ═══════════════════════════════════════════════════════════════════
+
+_shared_runtime_lock = threading.Lock()
+# (connection settings, runtime, the hook runtime it published)
+_shared_runtime: tuple[tuple[Any, ...], OpenBoxRuntime, object] | None = None
+
+
+def _process_core_runtime(config: GovernanceConfig, gc: Any) -> OpenBoxRuntime:
+    """The one hook runtime every middleware in the process shares.
+
+    The base SDK publishes a single active hook runtime per process. With a
+    runtime per middleware, the latest one disarmed every earlier one: their
+    tools' HTTP, DB and file calls went ungoverned without a log. A middleware
+    with other connection settings cannot share it (its hooks would be
+    evaluated with another key or policy), so it is refused. A new runtime is
+    built only when none is armed (none yet, or it was closed or replaced).
+    """
+    global _shared_runtime
+    settings = (
+        gc.api_url, gc.api_key, gc.governance_timeout, config.on_api_error,
+        gc.agent_did, gc.agent_private_key, gc.workload_private_key,
+    )
+    with _shared_runtime_lock:
+        if _shared_runtime is not None:
+            shared_settings, runtime, published = _shared_runtime
+            if published is not None and get_hook_runtime() is published:
+                if shared_settings != settings:
+                    raise OpenBoxConfigError(
+                        "OpenBox hook governance is already armed in this process with a "
+                        "different Core URL, API key, timeout, identity or on_api_error. "
+                        "Build every OpenBoxMiddleware in a process with the same settings."
+                    )
+                return runtime
+        before = get_hook_runtime()
+        runtime = create_core_runtime(
+            config,
+            api_url=gc.api_url,
+            api_key=gc.api_key,
+            governance_timeout=gc.governance_timeout,
+            agent_did=gc.agent_did,
+            agent_private_key=gc.agent_private_key,
+            workload_private_key=gc.workload_private_key,
+            extra_ignored_urls={gc.api_url},
+        )
+        published = get_hook_runtime()
+        _shared_runtime = (settings, runtime, published if published is not before else None)
+        return runtime
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -132,22 +186,13 @@ class OpenBoxMiddleware(AgentMiddleware):
 
         # Hook governance (HTTP/DB/file calls inside tools and model calls)
         # runs on the base SDK's instrumentation, built exactly as the
-        # LangGraph handler builds it. The hooks find their activity through
-        # this runtime's context store, bound around each call in
-        # middleware_hooks._run_in_activity.
+        # LangGraph handler builds it, once per process. The hooks find their
+        # activity through the runtime's context store, bound around each call
+        # in middleware_hooks._run_in_activity.
         self._core_runtime: OpenBoxRuntime | None = None
         self._context_store: ContextStore | None = None
         if gc.api_url and gc.api_key:
-            self._core_runtime = create_core_runtime(
-                self._config,
-                api_url=gc.api_url,
-                api_key=gc.api_key,
-                governance_timeout=gc.governance_timeout,
-                agent_did=gc.agent_did,
-                agent_private_key=gc.agent_private_key,
-                workload_private_key=gc.workload_private_key,
-                extra_ignored_urls={gc.api_url},
-            )
+            self._core_runtime = _process_core_runtime(self._config, gc)
             self._context_store = self._core_runtime.context_store
 
         self._known_subagents: frozenset[str] = frozenset(opts.known_subagents)
