@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from openbox_core.context import ContextStore
 from openbox_langgraph.types import GovernanceVerdictResponse, Verdict
 
 from openbox_deepagent.middleware import OpenBoxMiddleware, OpenBoxMiddlewareOptions
 from openbox_deepagent.middleware_factory import create_openbox_middleware
 from openbox_deepagent.middleware_hooks import (
+    SYNC_BRIDGE,
+    TURN_STATE_KEY,
     _extract_last_user_message,
     _extract_prompt_from_messages,
-    _run_with_otel_context,
+    _run_in_activity,
     handle_after_agent,
     handle_before_agent,
     handle_wrap_model_call,
@@ -29,6 +32,14 @@ from openbox_deepagent.subagent_resolver import (
 # Fixtures
 # ═══════════════════════════════════════════════════════════════════
 
+TURN = {"workflow_id": "wf-1", "run_id": "run-1"}
+
+
+def _turn_state(**turn):
+    """Agent state carrying the ids before_agent set for this invocation."""
+    return {TURN_STATE_KEY: {**TURN, **turn}}
+
+
 @pytest.fixture
 def mock_client():
     """Mock GovernanceClient that returns ALLOW verdict."""
@@ -40,26 +51,18 @@ def mock_client():
 
 
 @pytest.fixture
-def mock_span_processor():
-    """Mock WorkflowSpanProcessor."""
-    sp = MagicMock()
-    sp.set_activity_context = MagicMock()
-    sp.clear_activity_context = MagicMock()
-    sp.register_trace = MagicMock()
-    sp.unregister_workflow = MagicMock()
-    return sp
-
-
-@pytest.fixture
-def middleware(mock_client, mock_span_processor):
-    """OpenBoxMiddleware with mocked dependencies."""
+def middleware(mock_client):
+    """OpenBoxMiddleware with mocked dependencies and a real hook context store."""
     with patch("openbox_deepagent.middleware.get_global_config") as mock_gc, \
-         patch("openbox_deepagent.middleware.merge_config") as mock_mc:
+         patch("openbox_deepagent.middleware.merge_config") as mock_mc, \
+         patch("openbox_deepagent.middleware.create_core_runtime") as mock_runtime:
+        mock_runtime.return_value = MagicMock(context_store=ContextStore())
         mock_gc.return_value = MagicMock(
             api_url="http://test", api_key="obx_test_key",
             governance_timeout=30.0,
             agent_did=None,
             agent_private_key=None,
+            workload_private_key=None,
         )
         # merge_config returns a config-like object with all necessary attrs
         config = MagicMock()
@@ -84,7 +87,6 @@ def middleware(mock_client, mock_span_processor):
             tool_type_map={"search_web": "http"},
         ))
     mw._client = mock_client
-    mw._span_processor = mock_span_processor
     return mw
 
 
@@ -126,8 +128,10 @@ class TestConstruction:
                     governance_timeout=30.0,
                     agent_did=None,
                     agent_private_key=None,
+                    workload_private_key=None,
                 )
-                with patch("openbox_deepagent.middleware.GovernanceClient"):
+                with patch("openbox_deepagent.middleware.GovernanceClient"), \
+                     patch("openbox_deepagent.middleware.create_core_runtime"):
                     with patch("openbox_deepagent.middleware.merge_config") as mock_mc:
                         mock_mc.return_value = MagicMock()
 
@@ -154,12 +158,13 @@ class TestConstruction:
                 governance_timeout=30.0,
                 agent_did="did:aip:550e8400-e29b-41d4-a716-446655440000",
                 agent_private_key="key",
+                workload_private_key=None,
             )
             with patch("openbox_deepagent.middleware.GovernanceClient") as mock_client:
                 with patch("openbox_deepagent.middleware.merge_config") as mock_mc:
                     mock_mc.return_value = MagicMock(on_api_error="fail_open")
                     with patch(
-                        "openbox_langgraph.otel_setup.setup_opentelemetry_for_governance"
+                        "openbox_deepagent.middleware.create_core_runtime"
                     ) as mock_setup:
                         OpenBoxMiddleware()
 
@@ -176,6 +181,8 @@ class TestConstruction:
                             == "did:aip:550e8400-e29b-41d4-a716-446655440000"
                         )
                         assert setup_kwargs["agent_private_key"] == "key"
+                        # Core's own URL is never governed as a hook.
+                        assert setup_kwargs["extra_ignored_urls"] == {"https://test.openbox.ai"}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -267,17 +274,20 @@ class TestBeforeAgent:
         assert llm_event.prompt == "Research quantum computing"
 
     @pytest.mark.asyncio
-    async def test_sets_workflow_and_run_ids(self, middleware, state_with_user_msg, runtime):
-        await handle_before_agent(middleware, state_with_user_msg, runtime)
-        assert middleware._workflow_id.startswith("test-thread-42-")
-        assert middleware._run_id.startswith("test-thread-42-run-")
-        assert middleware._thread_id == "test-thread-42"
+    async def test_returns_turn_ids_as_state(self, middleware, state_with_user_msg, runtime):
+        update = await handle_before_agent(middleware, state_with_user_msg, runtime)
+        turn = update[TURN_STATE_KEY]
+        assert turn["workflow_id"].startswith("test-thread-42-")
+        assert turn["run_id"].startswith("test-thread-42-run-")
+        sent = {e[0][0].workflow_id for e in middleware._client.evaluate_event.call_args_list}
+        assert sent == {turn["workflow_id"]}
 
     @pytest.mark.asyncio
-    async def test_stores_prescreen_response(self, middleware, state_with_user_msg, runtime):
-        await handle_before_agent(middleware, state_with_user_msg, runtime)
-        assert middleware._pre_screen_response is not None
-        assert middleware._pre_screen_response.verdict == Verdict.ALLOW
+    async def test_returns_prescreen(self, middleware, state_with_user_msg, runtime):
+        update = await handle_before_agent(middleware, state_with_user_msg, runtime)
+        assert update[TURN_STATE_KEY]["pre_screen"] == {
+            "prompt": "Research quantum computing", "redacted_input": None,
+        }
 
     @pytest.mark.asyncio
     async def test_skips_workflow_started_when_disabled(
@@ -316,24 +326,17 @@ class TestBeforeAgent:
 class TestAfterAgent:
     @pytest.mark.asyncio
     async def test_sends_workflow_completed(self, middleware, state_with_user_msg, runtime):
-        middleware._workflow_id = "wf-123"
-        middleware._run_id = "run-456"
-        await handle_after_agent(middleware, state_with_user_msg, runtime)
+        state = {**state_with_user_msg, **_turn_state(workflow_id="wf-123", run_id="run-456")}
+        await handle_after_agent(middleware, state, runtime)
         event = middleware._client.evaluate_event.call_args[0][0]
         assert event.event_type == "WorkflowCompleted"
         assert event.status == "completed"
-
-    @pytest.mark.asyncio
-    async def test_cleans_up_span_processor(self, middleware, state_with_user_msg, runtime):
-        middleware._workflow_id = "wf-cleanup"
-        await handle_after_agent(middleware, state_with_user_msg, runtime)
-        middleware._span_processor.unregister_workflow.assert_called_once_with("wf-cleanup")
+        assert (event.workflow_id, event.activity_id) == ("wf-123", "run-456-wf")
 
     @pytest.mark.asyncio
     async def test_skips_when_disabled(self, middleware, state_with_user_msg, runtime):
         middleware._config.send_chain_end_event = False
-        middleware._workflow_id = "wf-skip"
-        await handle_after_agent(middleware, state_with_user_msg, runtime)
+        await handle_after_agent(middleware, {**state_with_user_msg, **_turn_state()}, runtime)
         middleware._client.evaluate_event.assert_not_called()
 
 
@@ -345,6 +348,7 @@ class TestWrapModelCall:
     @pytest.fixture
     def model_request(self):
         req = MagicMock()
+        req.state = _turn_state()
         req.messages = [MagicMock(type="human", content="What is AI?")]
         req.model = MagicMock(__str__=lambda self: "gpt-4o-mini")
         return req
@@ -362,10 +366,6 @@ class TestWrapModelCall:
 
     @pytest.mark.asyncio
     async def test_sends_llm_started_and_completed(self, middleware, model_request, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
 
         await handle_wrap_model_call(middleware, model_request, model_handler)
 
@@ -376,10 +376,9 @@ class TestWrapModelCall:
 
     @pytest.mark.asyncio
     async def test_reuses_prescreen_response(self, middleware, model_request, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = True
-        middleware._pre_screen_response = GovernanceVerdictResponse(verdict=Verdict.ALLOW)
+        model_request.state = _turn_state(
+            pre_screen={"prompt": "What is AI?", "redacted_input": None},
+        )
 
         await handle_wrap_model_call(middleware, model_request, model_handler)
 
@@ -389,30 +388,24 @@ class TestWrapModelCall:
         assert calls[0][0][0].event_type == "LLMCompleted"
 
     @pytest.mark.asyncio
-    async def test_skips_empty_prompt(self, middleware, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
+    async def test_governs_a_call_without_human_text(self, middleware, model_handler):
         req = MagicMock()
+        req.state = _turn_state()
         req.messages = [MagicMock(type="system", content="You are a bot")]
 
         await handle_wrap_model_call(middleware, req, model_handler)
         model_handler.assert_called_once()
-        middleware._client.evaluate_event.assert_not_called()
+        started = middleware._client.evaluate_event.call_args_list[0][0][0]
+        assert (started.event_type, started.prompt) == ("LLMStarted", "")
 
     @pytest.mark.asyncio
     async def test_calls_handler(self, middleware, model_request, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
         result = await handle_wrap_model_call(middleware, model_request, model_handler)
         model_handler.assert_called_once_with(model_request)
         assert result is model_handler.return_value
 
     @pytest.mark.asyncio
     async def test_extracts_token_metadata(self, middleware, model_request, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
         await handle_wrap_model_call(middleware, model_request, model_handler)
         calls = middleware._client.evaluate_event.call_args_list
         completed = calls[1][0][0]
@@ -421,13 +414,20 @@ class TestWrapModelCall:
         assert completed.total_tokens == 30
 
     @pytest.mark.asyncio
-    async def test_span_processor_lifecycle(self, middleware, model_request, model_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        await handle_wrap_model_call(middleware, model_request, model_handler)
-        middleware._span_processor.set_activity_context.assert_called_once()
-        middleware._span_processor.clear_activity_context.assert_called_once()
+    async def test_model_call_binds_activity_for_hooks(self, middleware, model_request):
+        store = middleware._context_store
+        seen = {}
+
+        async def handler(req):
+            seen["ctx"] = store.current_activity_context()
+            return MagicMock(message=MagicMock(content="ok", tool_calls=[]))
+
+        await handle_wrap_model_call(middleware, model_request, handler)
+        started = middleware._client.evaluate_event.call_args_list[0][0][0]
+        assert seen["ctx"].activity_type == "llm_call"
+        assert seen["ctx"].activity_id == started.activity_id
+        assert seen["ctx"].activity_input == started.activity_input
+        assert store.current_activity_context() is None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -438,12 +438,14 @@ class TestWrapToolCall:
     @pytest.fixture
     def tool_request(self):
         req = MagicMock()
+        req.state = _turn_state()
         req.tool_call = {"name": "search_web", "args": {"query": "quantum"}, "id": "call_1"}
         return req
 
     @pytest.fixture
     def task_request(self):
         req = MagicMock()
+        req.state = _turn_state()
         req.tool_call = {
             "name": "task",
             "args": {"description": "Research AI", "subagent_type": "researcher"},
@@ -457,8 +459,6 @@ class TestWrapToolCall:
 
     @pytest.mark.asyncio
     async def test_sends_tool_started_and_completed(self, middleware, tool_request, tool_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         await handle_wrap_tool_call(middleware, tool_request, tool_handler)
 
         calls = middleware._client.evaluate_event.call_args_list
@@ -469,37 +469,35 @@ class TestWrapToolCall:
 
     @pytest.mark.asyncio
     async def test_subagent_detection(self, middleware, task_request, tool_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         await handle_wrap_tool_call(middleware, task_request, tool_handler)
 
         started = middleware._client.evaluate_event.call_args_list[0][0][0]
         assert started.subagent_name == "researcher"
         assert started.tool_type == "a2a"
 
+    @pytest.mark.parametrize("request_fixture", ["task_request", "tool_request"])
     @pytest.mark.asyncio
-    async def test_subagent_registers_span_processor(self, middleware, task_request, tool_handler):
-        """Subagent tools get span-level governance — SpanProcessor context is registered."""
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        await handle_wrap_tool_call(middleware, task_request, tool_handler)
-        middleware._span_processor.set_activity_context.assert_called_once()
-        middleware._span_processor.clear_activity_context.assert_called_once()
+    async def test_tool_body_runs_inside_its_activity(self, middleware, request_fixture, request):
+        """Hooks inside a tool (subagents included) resolve to that tool's
+        activity, with the same activity_input as its ToolStarted."""
+        store = middleware._context_store
+        seen = {}
 
-    @pytest.mark.asyncio
-    async def test_regular_tool_registers_span_processor(
-        self, middleware, tool_request, tool_handler,
-    ):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        await handle_wrap_tool_call(middleware, tool_request, tool_handler)
-        middleware._span_processor.set_activity_context.assert_called_once()
-        middleware._span_processor.clear_activity_context.assert_called_once()
+        async def handler(req):
+            seen["ctx"] = store.current_activity_context()
+            return MagicMock(content="ok")
+
+        tool_call_request = request.getfixturevalue(request_fixture)
+        await handle_wrap_tool_call(middleware, tool_call_request, handler)
+        started = middleware._client.evaluate_event.call_args_list[0][0][0]
+        assert seen["ctx"].workflow_id == "wf-1"
+        assert seen["ctx"].activity_id == started.activity_id
+        assert seen["ctx"].activity_type == started.activity_type
+        assert seen["ctx"].activity_input == started.activity_input
+        assert store.current_activity_context() is None
 
     @pytest.mark.asyncio
     async def test_tool_classification_metadata(self, middleware, tool_request, tool_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         await handle_wrap_tool_call(middleware, tool_request, tool_handler)
 
         started = middleware._client.evaluate_event.call_args_list[0][0][0]
@@ -512,10 +510,9 @@ class TestWrapToolCall:
 
     @pytest.mark.asyncio
     async def test_skip_tool_types(self, middleware, tool_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         middleware._config.skip_tool_types = {"read_file"}
         req = MagicMock()
+        req.state = _turn_state()
         req.tool_call = {"name": "read_file", "args": {"path": "/tmp"}, "id": "call_3"}
 
         await handle_wrap_tool_call(middleware, req, tool_handler)
@@ -523,20 +520,16 @@ class TestWrapToolCall:
         middleware._client.evaluate_event.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_error_clears_span_processor(self, middleware, tool_request):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
+    async def test_error_unbinds_activity(self, middleware, tool_request):
         failing_handler = AsyncMock(side_effect=RuntimeError("tool failed"))
 
         with pytest.raises(RuntimeError, match="tool failed"):
             await handle_wrap_tool_call(middleware, tool_request, failing_handler)
-        middleware._span_processor.clear_activity_context.assert_called_once()
+        assert middleware._context_store.current_activity_context() is None
 
     @pytest.mark.asyncio
     async def test_block_verdict_raises(self, middleware, tool_request, tool_handler):
         from openbox_langgraph.errors import GovernanceBlockedError
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         middleware._client.evaluate_event = AsyncMock(return_value=GovernanceVerdictResponse(
             verdict=Verdict.BLOCK, reason="Tool blocked",
         ))
@@ -546,8 +539,6 @@ class TestWrapToolCall:
 
     @pytest.mark.asyncio
     async def test_calls_handler(self, middleware, tool_request, tool_handler):
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
         result = await handle_wrap_tool_call(middleware, tool_request, tool_handler)
         tool_handler.assert_called_once_with(tool_request)
         assert result is tool_handler.return_value
@@ -561,12 +552,14 @@ class TestFactory:
     def test_create_openbox_middleware_returns_instance(self):
         with patch("openbox_langgraph.config.initialize"), \
              patch("openbox_deepagent.middleware.get_global_config") as mock_gc, \
-             patch("openbox_deepagent.middleware.merge_config") as mock_mc:
+             patch("openbox_deepagent.middleware.merge_config") as mock_mc, \
+             patch("openbox_deepagent.middleware.create_core_runtime"):
             mock_gc.return_value = MagicMock(
                 api_url="http://test", api_key="obx_test_key",
                 governance_timeout=30.0,
                 agent_did=None,
                 agent_private_key=None,
+                workload_private_key=None,
             )
             mock_mc.return_value = MagicMock(
                 on_api_error="fail_open", tool_type_map={},
@@ -582,84 +575,83 @@ class TestFactory:
             assert isinstance(mw, OpenBoxMiddleware)
             assert mw.get_known_subagents() == ["researcher"]
 
+    def test_real_construction_arms_base_hook_runtime(self):
+        """Unmocked construction, as a customer does it. The legacy in-repo hook
+        setup it used to call raises on openbox-langgraph-sdk-python 1.x."""
+        mw = create_openbox_middleware(
+            api_url="http://localhost:1", api_key="obx_test_construct", validate=False,
+        )
+        try:
+            assert mw._core_runtime is not None
+            assert mw._context_store is mw._core_runtime.context_store
+        finally:
+            mw._core_runtime.close()  # uninstall the process-wide instrumentation
+
 
 # ═══════════════════════════════════════════════════════════════════
-# OTel context propagation tests
+# Activity binding for hook governance
 # ═══════════════════════════════════════════════════════════════════
 
-class TestOtelContextPropagation:
-    """Verify OTel trace context bridges asyncio.Task boundaries."""
+class TestActivityBinding:
+    """Hooks inside a call resolve to the activity bound around it."""
 
     @pytest.mark.asyncio
-    async def test_run_with_otel_context_creates_span(self, middleware):
-        """_run_with_otel_context creates an explicit child span."""
-        middleware._workflow_id = "wf-otel"
-        handler = AsyncMock(return_value="result")
-        request = MagicMock()
+    async def test_binds_during_call_and_resets(self, middleware):
+        store = middleware._context_store
+        seen = {}
 
-        with patch("openbox_deepagent.middleware_hooks._tracer") as mock_tracer, \
-             patch("openbox_deepagent.middleware_hooks.otel_context") as mock_ctx, \
-             patch("openbox_deepagent.middleware_hooks.otel_trace") as mock_trace:
-            mock_span = MagicMock()
-            mock_span.get_span_context.return_value.trace_id = 12345
-            mock_tracer.start_span.return_value = mock_span
-            mock_ctx.get_current.return_value = "parent_ctx"
-            mock_trace.set_span_in_context.return_value = "span_ctx"
+        async def handler(req):
+            seen["ctx"] = store.current_activity_context()
+            return "result"
 
-            result = await _run_with_otel_context(
-                middleware, "tool.search_web", "act-1", handler, request,
-            )
-
-            assert result == "result"
-            mock_tracer.start_span.assert_called_once()
-            call_kwargs = mock_tracer.start_span.call_args
-            assert call_kwargs[0][0] == "tool.search_web"
-            assert call_kwargs[1]["context"] == "parent_ctx"
-            mock_span.end.assert_called_once()
+        result = await _run_in_activity(
+            middleware, {"workflow_id": "wf-a", "run_id": "run-a"}, "act-1", "search_web",
+            [{"q": "x"}], handler, MagicMock(),
+        )
+        assert result == "result"
+        assert (seen["ctx"].workflow_id, seen["ctx"].run_id) == ("wf-a", "run-a")
+        assert (seen["ctx"].activity_id, seen["ctx"].activity_type) == ("act-1", "search_web")
+        assert seen["ctx"].activity_input == [{"q": "x"}]
+        assert store.current_activity_context() is None
 
     @pytest.mark.asyncio
-    async def test_run_with_otel_context_registers_trace(self, middleware):
-        """Span's trace_id is registered with SpanProcessor."""
-        middleware._workflow_id = "wf-otel"
-        handler = AsyncMock(return_value="ok")
+    async def test_hook_stop_mark_is_dropped_when_the_call_ends(self, middleware):
+        """A hook stop aborts the rest of that call only; a retry starts clean."""
+        store = middleware._context_store
 
-        with patch("openbox_deepagent.middleware_hooks._tracer") as mock_tracer, \
-             patch("openbox_deepagent.middleware_hooks.otel_context"), \
-             patch("openbox_deepagent.middleware_hooks.otel_trace"):
-            mock_span = MagicMock()
-            mock_span.get_span_context.return_value.trace_id = 99999
-            mock_tracer.start_span.return_value = mock_span
+        async def handler(req):
+            store.mark_activity_aborted("wf-a", "act-1")  # what a hook stop does
+            raise RuntimeError("hook stopped the call")
 
-            await _run_with_otel_context(
-                middleware, "llm.call", "act-2", handler, MagicMock(),
+        with pytest.raises(RuntimeError):
+            await _run_in_activity(
+                middleware, {"workflow_id": "wf-a", "run_id": "run-a"}, "act-1", "t", None,
+                handler, MagicMock(),
             )
-
-            middleware._span_processor.register_trace.assert_called_once_with(
-                99999, "wf-otel", "act-2",
-            )
+        assert not store.is_activity_aborted("wf-a", "act-1")
 
     @pytest.mark.asyncio
-    async def test_wrap_tool_call_uses_otel_span(self, middleware):
-        """handle_wrap_tool_call delegates to _run_with_otel_context."""
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
+    async def test_without_hook_runtime_just_calls(self, middleware):
+        middleware._context_store = None
+        handler = AsyncMock(return_value="plain")
+        assert await _run_in_activity(middleware, TURN, "a", "t", None, handler, "req") == "plain"
+        handler.assert_awaited_once_with("req")
+
+    @pytest.mark.asyncio
+    async def test_wrap_tool_call_runs_tool_in_activity(self, middleware):
         tool_handler = AsyncMock(return_value=MagicMock(content="results"))
         tool_request = MagicMock()
+        tool_request.state = _turn_state()
         tool_request.tool_call = {"name": "search_web", "args": {"q": "test"}, "id": "c1"}
 
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    new_callable=AsyncMock, return_value=tool_handler.return_value) as mock_otel:
+        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
+                    new_callable=AsyncMock, return_value=tool_handler.return_value) as mock_run:
             await handle_wrap_tool_call(middleware, tool_request, tool_handler)
-            mock_otel.assert_called_once()
-            assert mock_otel.call_args[0][1].startswith("tool.")
+            mock_run.assert_called_once()
+            assert mock_run.call_args[0][3] == "search_web"
 
     @pytest.mark.asyncio
-    async def test_wrap_model_call_uses_otel_span(self, middleware):
-        """handle_wrap_model_call delegates to _run_with_otel_context."""
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
+    async def test_wrap_model_call_runs_model_in_activity(self, middleware):
 
         model_response = MagicMock()
         model_response.message = MagicMock(
@@ -668,316 +660,146 @@ class TestOtelContextPropagation:
         )
         model_handler = AsyncMock(return_value=model_response)
         model_request = MagicMock()
+        model_request.state = _turn_state()
         model_request.messages = [MagicMock(type="human", content="What is AI?")]
         model_request.model = MagicMock(__str__=lambda self: "gpt-4o")
 
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    new_callable=AsyncMock, return_value=model_response) as mock_otel:
+        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
+                    new_callable=AsyncMock, return_value=model_response) as mock_run:
             await handle_wrap_model_call(middleware, model_request, model_handler)
-            mock_otel.assert_called_once()
-            assert mock_otel.call_args[0][1] == "llm.call"
+            mock_run.assert_called_once()
+            assert mock_run.call_args[0][3] == "llm_call"
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Hook-level HITL retry tests
+# Hook approvals wait in place: the governed call is never re-run
 # ═══════════════════════════════════════════════════════════════════
 
-class TestHookHITLRetry:
-    """Tests for REQUIRE_APPROVAL from OTel hooks (httpx/file/DB spans)."""
+class TestHookApproval:
+    """A hook's REQUIRE_APPROVAL waits inside the call (the adapter's approval
+    waiter). What reaches the middleware is a stop, never a reason to re-run
+    the tool or the model call."""
 
     @pytest.fixture
     def tool_request(self):
         req = MagicMock()
+        req.state = _turn_state()
         req.tool_call = {"name": "search_web", "args": {"query": "test"}, "id": "call_1"}
         return req
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_polls_and_retries(self, middleware, tool_request):
-        """REQUIRE_APPROVAL from hook → poll → approval → retry tool."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        success_result = MagicMock(content="Search results")
-
-        # First call raises REQUIRE_APPROVAL, second succeeds
-        call_count = 0
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-            return success_result
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock) as mock_poll:
-            result = await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        assert result is success_result
-        assert call_count == 2
-        mock_poll.assert_called_once()
-        middleware._span_processor.clear_activity_abort.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_rejected(self, middleware, tool_request):
-        """REQUIRE_APPROVAL → poll → rejected → GovernanceHaltError."""
-        from openbox_langgraph.errors import (
-            ApprovalRejectedError,
-            GovernanceBlockedError,
-            GovernanceHaltError,
-        )
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalRejectedError("Rejected by reviewer")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        middleware._span_processor.clear_activity_context.assert_called()
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_expired(self, middleware, tool_request):
-        """REQUIRE_APPROVAL → poll → expired → GovernanceHaltError."""
-        from openbox_langgraph.errors import (
-            ApprovalExpiredError,
-            GovernanceBlockedError,
-            GovernanceHaltError,
-        )
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalExpiredError("Approval expired")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-    @pytest.mark.asyncio
-    async def test_hook_block_verdict_still_propagates(self, middleware, tool_request):
-        """BLOCK from hook → propagates as GovernanceBlockedError, not caught by retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            raise GovernanceBlockedError("block", "Blocked by policy", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context):
-            with pytest.raises(GovernanceBlockedError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        # Should have sent ToolCompleted(failed)
-        calls = middleware._client.evaluate_event.call_args_list
-        event_types = [c[0][0].event_type for c in calls]
-        assert "ToolCompleted" in event_types
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_clears_abort_flag(self, middleware, tool_request):
-        """Abort flag cleared before retry so subsequent hooks don't short-circuit."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-
-        call_count = 0
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise GovernanceBlockedError("require_approval", "Approval needed", "file:///tmp/x")
-            return MagicMock(content="ok")
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        # clear_activity_abort called with workflow_id and the activity_id
-        middleware._span_processor.clear_activity_abort.assert_called_once()
-        args = middleware._span_processor.clear_activity_abort.call_args[0]
-        assert args[0] == "wf-1"  # workflow_id
-
-    @pytest.mark.asyncio
-    async def test_wrapped_require_approval_polls_and_retries(self, middleware):
-        """Wrapped GovernanceBlockedError (e.g. subagent LLM → OpenAI SDK) → poll → retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        success_result = MagicMock(content="Task completed")
-        req = MagicMock()
-        req.tool_call = {
-            "name": "task",
-            "args": {"description": "Research AI", "subagent_type": "researcher"},
-            "id": "c1",
-        }
-
-        # First call raises wrapped error, second succeeds
-        gov_err = GovernanceBlockedError("require_approval", "Approval needed", "https://api.openai.com")
-        wrapped_err = RuntimeError("Connection error.")
-        wrapped_err.__cause__ = gov_err
-
-        mock_otel = AsyncMock(side_effect=[wrapped_err, success_result])
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context", mock_otel), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock) as mock_poll:
-            result = await handle_wrap_tool_call(middleware, req, AsyncMock())
-
-        assert result is success_result
-        assert mock_otel.call_count == 2
-        mock_poll.assert_called_once()
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Hook-level HITL retry in model call tests
-# ═══════════════════════════════════════════════════════════════════
-
-class TestModelCallHookHITLRetry:
-    """Tests for REQUIRE_APPROVAL from OTel hooks during LLM calls."""
 
     @pytest.fixture
     def model_request(self):
         req = MagicMock()
+        req.state = _turn_state()
         req.messages = [MagicMock(type="human", content="What is AI?")]
         req.model = MagicMock(__str__=lambda self: "gpt-4o-mini")
         return req
 
-    @pytest.fixture
-    def model_response(self):
-        resp = MagicMock()
-        resp.message = MagicMock(
-            content="AI is artificial intelligence.",
-            response_metadata={"model_name": "gpt-4o-mini"},
-            usage_metadata={"input_tokens": 10, "output_tokens": 20},
-            tool_calls=[],
+    @pytest.mark.asyncio
+    async def test_runtime_carries_the_approval_waiter(self):
+        from openbox_langgraph.activity_approval import ActivityApprovalWaiter
+
+        mw = create_openbox_middleware(
+            api_url="http://localhost:1", api_key="obx_test_waiter", validate=False,
         )
-        return resp
+        try:
+            assert isinstance(mw._core_runtime.adapter.approval_waiter, ActivityApprovalWaiter)
+        finally:
+            mw._core_runtime.close()
 
     @pytest.mark.asyncio
-    async def test_direct_require_approval_polls_and_retries(
-        self, middleware, model_request, model_response,
-    ):
-        """Direct GovernanceBlockedError(require_approval) → poll → retry LLM call."""
+    async def test_unresolved_hook_approval_stops_the_tool_once(self, middleware, tool_request):
+        """Without a waiter the adapter raises the pending approval: the tool
+        is not re-run and nothing is polled."""
         from openbox_langgraph.errors import GovernanceBlockedError
 
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
+        tool = AsyncMock(side_effect=[
+            GovernanceBlockedError("require_approval", "Needs approval", "https://api.com"),
+            MagicMock(content="a re-run"),
+        ])
+        with patch("openbox_deepagent.middleware_hooks.poll_until_decision",
+                   new_callable=AsyncMock) as poll:
+            with pytest.raises(GovernanceBlockedError):
+                await handle_wrap_tool_call(middleware, tool_request, tool)
 
-        call_count = 0
+        assert tool.await_count == 1
+        poll.assert_not_called()
+        failed = middleware._client.evaluate_event.call_args_list[-1][0][0]
+        assert (failed.event_type, failed.status) == ("ToolCompleted", "failed")
 
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.openai.com")
-            return model_response
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            result = await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-        assert call_count == 2
-        assert result is model_response
-
+    @pytest.mark.parametrize("decision", ["rejected", "expired", "wrapped"])
     @pytest.mark.asyncio
-    async def test_wrapped_require_approval_polls_and_retries(
-        self, middleware, model_request, model_response,
+    async def test_rejected_or_expired_hook_approval_halts(
+        self, middleware, tool_request, decision,
     ):
-        """Wrapped GovernanceBlockedError (e.g. inside APIConnectionError) → poll → retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
-
-        call_count = 0
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Simulate OpenAI SDK wrapping: raise SomeError from GovernanceBlockedError
-                gov_err = GovernanceBlockedError("require_approval", "Approval needed", "https://api.openai.com")
-                raise RuntimeError("Connection error.") from gov_err
-            return model_response
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            result = await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-        assert call_count == 2
-        assert result is model_response
-
-    @pytest.mark.asyncio
-    async def test_wrapped_non_governance_error_propagates(self, middleware, model_request):
-        """Non-governance error wrapped → propagates as-is."""
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
-
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            raise RuntimeError("Actual connection error")
-
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context):
-            with pytest.raises(RuntimeError, match="Actual connection error"):
-                await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-    @pytest.mark.asyncio
-    async def test_wrapped_require_approval_rejected(self, middleware, model_request):
-        """Wrapped REQUIRE_APPROVAL → poll → rejected → GovernanceHaltError."""
         from openbox_langgraph.errors import (
+            ApprovalExpiredError,
             ApprovalRejectedError,
-            GovernanceBlockedError,
             GovernanceHaltError,
         )
 
-        middleware._workflow_id = "wf-1"
-        middleware._run_id = "run-1"
-        middleware._first_llm_call = False
-        middleware._pre_screen_response = None
+        error = {
+            "rejected": ApprovalRejectedError("Rejected by reviewer"),
+            "expired": ApprovalExpiredError("Approval expired"),
+        }.get(decision)
+        if error is None:  # an LLM SDK wraps the transport error
+            error = RuntimeError("Connection error.")
+            error.__cause__ = ApprovalRejectedError("Rejected by reviewer")
+        tool = AsyncMock(side_effect=error)
 
-        async def mock_otel_context(mw, span_name, act_id, handler, request):
-            gov_err = GovernanceBlockedError("require_approval", "Needs approval", "https://api.openai.com")
-            raise RuntimeError("Connection error.") from gov_err
+        with pytest.raises(GovernanceHaltError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+        assert tool.await_count == 1
+        failed = middleware._client.evaluate_event.call_args_list[-1][0][0]
+        assert (failed.event_type, failed.status) == ("ToolCompleted", "failed")
 
-        with patch("openbox_deepagent.middleware_hooks._run_with_otel_context",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalRejectedError("Rejected")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_model_call(middleware, model_request, AsyncMock())
+    @pytest.mark.asyncio
+    async def test_hook_block_propagates(self, middleware, tool_request):
+        from openbox_langgraph.errors import GovernanceBlockedError
+
+        tool = AsyncMock(side_effect=GovernanceBlockedError(
+            "block", "Blocked by policy", "https://api.com",
+        ))
+        with pytest.raises(GovernanceBlockedError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+        event_types = [c[0][0].event_type for c in middleware._client.evaluate_event.call_args_list]
+        assert "ToolCompleted" in event_types
+
+    @pytest.mark.asyncio
+    async def test_failed_completion_never_replaces_the_stop(self, middleware, tool_request):
+        from openbox_langgraph.errors import GovernanceBlockedError, OpenBoxNetworkError
+
+        middleware._client.evaluate_event = AsyncMock(side_effect=[
+            GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # ToolStarted
+            OpenBoxNetworkError("Core down"),  # ToolCompleted(failed)
+        ])
+        tool = AsyncMock(side_effect=GovernanceBlockedError("block", "no", "https://api.com"))
+        with pytest.raises(GovernanceBlockedError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+
+    @pytest.mark.parametrize("decision", ["rejected", "wrapped"])
+    @pytest.mark.asyncio
+    async def test_rejected_hook_approval_in_a_model_call_halts(
+        self, middleware, model_request, decision,
+    ):
+        from openbox_langgraph.errors import ApprovalRejectedError, GovernanceHaltError
+
+        error = ApprovalRejectedError("Rejected by reviewer")
+        if decision == "wrapped":
+            wrapped = RuntimeError("Connection error.")
+            wrapped.__cause__ = error
+            error = wrapped
+        model = AsyncMock(side_effect=error)
+
+        with pytest.raises(GovernanceHaltError):
+            await handle_wrap_model_call(middleware, model_request, model)
+        assert model.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_other_model_call_errors_propagate_as_is(self, middleware, model_request):
+        model = AsyncMock(side_effect=RuntimeError("Actual connection error"))
+        with pytest.raises(RuntimeError, match="Actual connection error"):
+            await handle_wrap_model_call(middleware, model_request, model)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1015,8 +837,6 @@ class TestSyncMiddlewareWrappers:
         result = middleware.before_agent(state_with_user_msg, runtime)
 
         assert result == {"status": "started"}
-        assert middleware._sync_mode is True
-        middleware._span_processor.set_sync_mode.assert_called_once_with(True)
         middleware._run_async.assert_called_once()
 
     def test_after_agent_delegates_to_async_handler(self, middleware, state_with_user_msg, runtime):
@@ -1031,16 +851,10 @@ class TestSyncMiddlewareWrappers:
         assert result is None
         middleware._run_async.assert_called_once()
 
-    def test_wrap_model_call_registers_sync_span_context(self, middleware):
+    def test_wrap_model_call_runs_sync_handler_inside_governance(self, middleware):
         request = MagicMock()
         request.messages = [MagicMock(type="human", content="hello")]
         handler = MagicMock(return_value="handler-result")
-        middleware._workflow_id = "wf-sync"
-        middleware._run_id = "run-sync"
-        span = MagicMock()
-        span.get_span_context.return_value.trace_id = 12345
-        tracer = MagicMock()
-        tracer.start_span.return_value = span
 
         async def fake_handle(mw, req, async_handler):
             assert mw is middleware
@@ -1051,34 +865,17 @@ class TestSyncMiddlewareWrappers:
         with patch(
             "openbox_deepagent.middleware_hooks.handle_wrap_model_call",
             side_effect=fake_handle,
-        ) as mock_handle, patch(
-            "opentelemetry.trace.get_tracer",
-            return_value=tracer,
-        ), patch(
-            "opentelemetry.trace.set_span_in_context",
-            return_value="span-context",
-        ), patch("opentelemetry.context.attach", return_value="token"), patch(
-            "opentelemetry.context.detach",
-        ) as detach:
+        ) as mock_handle:
             result = middleware.wrap_model_call(request, handler)
 
         assert result == "model-result"
         mock_handle.assert_called_once()
-        middleware._span_processor.register_trace.assert_any_call(12345, "wf-sync", ANY)
-        middleware._span_processor.set_activity_context.assert_called()
-        span.end.assert_called_once()
-        detach.assert_called_once_with("token")
+        handler.assert_called_once_with(request)
 
-    def test_wrap_tool_call_registers_sync_span_context(self, middleware):
+    def test_wrap_tool_call_runs_sync_handler_inside_governance(self, middleware):
         request = MagicMock()
         request.tool_call = {"name": "search_web", "args": {"query": "ai"}}
         handler = MagicMock(return_value="handler-result")
-        middleware._workflow_id = "wf-sync"
-        middleware._run_id = "run-sync"
-        span = MagicMock()
-        span.get_span_context.return_value.trace_id = 67890
-        tracer = MagicMock()
-        tracer.start_span.return_value = span
 
         async def fake_handle(mw, req, async_handler):
             assert mw is middleware
@@ -1089,23 +886,12 @@ class TestSyncMiddlewareWrappers:
         with patch(
             "openbox_deepagent.middleware_hooks.handle_wrap_tool_call",
             side_effect=fake_handle,
-        ) as mock_handle, patch(
-            "opentelemetry.trace.get_tracer",
-            return_value=tracer,
-        ), patch(
-            "opentelemetry.trace.set_span_in_context",
-            return_value="span-context",
-        ), patch("opentelemetry.context.attach", return_value="token"), patch(
-            "opentelemetry.context.detach",
-        ) as detach:
+        ) as mock_handle:
             result = middleware.wrap_tool_call(request, handler)
 
         assert result == "tool-result"
         mock_handle.assert_called_once()
-        middleware._span_processor.register_trace.assert_any_call(67890, "wf-sync", ANY)
-        middleware._span_processor.set_activity_context.assert_called()
-        span.end.assert_called_once()
-        detach.assert_called_once_with("token")
+        handler.assert_called_once_with(request)
 
     @pytest.mark.asyncio
     async def test_async_entrypoints_delegate_to_hook_functions(
@@ -1113,6 +899,7 @@ class TestSyncMiddlewareWrappers:
     ):
         model_request = MagicMock()
         tool_request = MagicMock()
+        tool_request.state = _turn_state()
         handler = AsyncMock()
 
         with patch(
@@ -1133,8 +920,6 @@ class TestSyncMiddlewareWrappers:
             return_value="tool",
         ) as tool:
             assert await middleware.abefore_agent(state_with_user_msg, runtime) == {"before": True}
-            assert middleware._sync_mode is False
-            middleware._span_processor.set_sync_mode.assert_called_with(False)
             assert await middleware.aafter_agent(state_with_user_msg, runtime) == {"after": True}
             assert await middleware.awrap_model_call(model_request, handler) == "model"
             assert await middleware.awrap_tool_call(tool_request, handler) == "tool"
@@ -1211,3 +996,38 @@ class TestSubagentResolver:
         graph.interrupt_after = []
         graph.interruptAfter = []
         assert graph_has_interrupt_on(graph) is False
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Per-turn state never lives on the middleware
+# ═══════════════════════════════════════════════════════════════════
+
+class TestPerTurnState:
+    @pytest.mark.asyncio
+    async def test_abort_mark_is_cleared_for_the_bound_turn(self, middleware):
+        """A stop's abort mark is dropped for the turn the call ran in, even
+        when another turn has started on the middleware meanwhile."""
+        store = middleware._context_store
+        middleware._workflow_id = "wf-1"  # where the middleware used to keep the turn
+        req = MagicMock()
+        req.tool_call = {"name": "search_web", "args": {"query": "q"}, "id": "c1"}
+        req.state = _turn_state()
+        bound = {}
+
+        async def tool(_req):
+            ctx = store.current_activity_context()
+            bound["activity_id"] = ctx.activity_id
+            store.mark_activity_aborted(ctx.workflow_id, ctx.activity_id)  # a hook stop
+            middleware._workflow_id = "wf-2"  # another turn starts meanwhile
+            raise RuntimeError("stopped")
+
+        with pytest.raises(RuntimeError):
+            await handle_wrap_tool_call(middleware, req, tool)
+        assert not store.is_activity_aborted("wf-1", bound["activity_id"])
+
+    def test_sync_bridge_is_per_call(self, middleware):
+        async def flag():
+            return SYNC_BRIDGE.get()
+
+        assert middleware._run_async(flag()) is True
+        assert SYNC_BRIDGE.get() is False
