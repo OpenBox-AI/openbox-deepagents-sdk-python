@@ -39,10 +39,11 @@ This package extends [`openbox-langgraph-sdk-python`](https://pypi.org/project/o
 The SDK implements LangChain's `AgentMiddleware` interface, hooking into the agent lifecycle at four points:
 
 ```
-invoke() → abefore_agent  (SignalReceived → WorkflowStarted → pre-screen guardrails)
+invoke() → abefore_agent  (SignalReceived → WorkflowStarted → pre-screen guardrails,
+                             each verdict enforced before the agent runs)
          → awrap_model_call (LLMStarted → PII redaction → model → LLMCompleted)
-         → awrap_tool_call  (ToolStarted → tool execution with trace spans → ToolCompleted)
-         → aafter_agent     (WorkflowCompleted + SpanProcessor cleanup)
+         → awrap_tool_call  (ToolStarted → tool execution, hooks governed → ToolCompleted)
+         → aafter_agent     (WorkflowCompleted)
 ```
 
 ### Core modules
@@ -50,7 +51,7 @@ invoke() → abefore_agent  (SignalReceived → WorkflowStarted → pre-screen g
 | Module | Purpose |
 |---|---|
 | `middleware_factory.py` | `create_openbox_middleware()` factory — validates API key, sets global config, returns `OpenBoxMiddleware` |
-| `middleware.py` | `OpenBoxMiddleware` class — sync/async hooks, span management, sync-to-async bridge |
+| `middleware.py` | `OpenBoxMiddleware` class — sync/async hooks, hook runtime setup, sync-to-async bridge |
 | `middleware_hooks.py` | Stateless hook implementations — governance event construction, PII redaction, HITL retry loops |
 | `subagent_resolver.py` | Subagent detection — extracts `subagent_type` from `task` tool args, HITL conflict detection |
 
@@ -58,12 +59,12 @@ invoke() → abefore_agent  (SignalReceived → WorkflowStarted → pre-screen g
 
 - **Pre-screen optimization**: The first `LLMStarted` fires in `abefore_agent` and caches the response. `awrap_model_call` reuses it for the first LLM call to avoid a duplicate governance round-trip.
 - **Tool classification**: `_resolve_tool_type()` checks `tool_type_map` first, falls back to `"a2a"` for subagent tools, and appends an `__openbox` sentinel to `activity_input` for Rego policy targeting.
-- **Span bridging**: LangGraph spawns `asyncio.Task`s for tool/LLM execution, breaking trace context. The SDK manually creates spans and registers trace IDs with the `WorkflowSpanProcessor`.
+- **Hook governance**: HTTP, database and file calls are governed by the base SDK's (`openbox-sdk-python`) instrumentation, set up the same way as in the LangGraph handler. Each tool and model call runs with its activity bound, so a hook inside it (including inside a subagent's `task` call) is evaluated as part of that activity, with the same `activity_input` as its `ToolStarted`.
 - **Sync mode**: When `invoke()` (not `ainvoke()`) is used, governance calls switch to sync `httpx.Client` via `evaluate_event_sync()` to avoid context cancellation from `asyncio.run()` teardown.
 
 ### Dependency on openbox-langgraph-sdk-python
 
-Heavy dependency — imports `GovernanceClient`, `GovernanceConfig`, `WorkflowSpanProcessor`, `enforce_verdict`, `poll_until_decision`, all error types, and `LangChainGovernanceEvent`. Changes to that package's internals directly affect this one.
+Heavy dependency — imports `GovernanceClient`, `GovernanceConfig`, `create_core_runtime`, `build_activity_context`, `telemetry_only`, `enforce_verdict`, `poll_until_decision`, all error types, and `LangChainGovernanceEvent`, plus `activity_scope` from `openbox-sdk-python`. Changes to that package's internals directly affect this one. Every governance request goes through it, so Core's refusal, retry and verdict rules are the ones it implements (see [Error handling](#error-handling)).
 
 ---
 
@@ -109,7 +110,7 @@ Your graph code is untouched.
 pip install openbox-deepagent-sdk-python
 ```
 
-**Requirements:** Python 3.11+, `openbox-langgraph-sdk-python >= 0.2.0`, `langchain >= 0.3.0`, `langgraph >= 0.2`
+**Requirements:** Python 3.11+, `openbox-langgraph-sdk-python >= 1.3.0`, `openbox-sdk-python >= 1.4.1`, `langchain >= 0.3.0`, `langgraph >= 0.2`
 
 ---
 
@@ -191,14 +192,14 @@ asyncio.run(main())
 | `governance_timeout` | `float` | `30.0` | HTTP timeout in seconds for governance calls |
 | `session_id` | `str` | `None` | Optional session identifier |
 | `send_chain_start_event` | `bool` | `True` | Send `WorkflowStarted` event |
-| `send_chain_end_event` | `bool` | `True` | Send `WorkflowCompleted` event |
+| `send_chain_end_event` | `bool` | `True` | Send `WorkflowCompleted` event (a governance stop is raised either way) |
 | `send_llm_start_event` | `bool` | `True` | Send `LLMStarted` event (enables prompt guardrails + PII redaction) |
 | `send_llm_end_event` | `bool` | `True` | Send `LLMCompleted` event |
 | `send_tool_start_event` | `bool` | `True` | Send `ToolStarted` event |
 | `send_tool_end_event` | `bool` | `True` | Send `ToolCompleted` event |
 | `tool_type_map` | `dict[str, str]` | `{}` | Map tool names to semantic types for classification |
 | `skip_tool_types` | `set[str]` | `set()` | Tool names to skip governance for entirely |
-| `sqlalchemy_engine` | `Engine` | `None` | SQLAlchemy Engine instance to instrument for DB governance. Required when the engine is created before the middleware (see [Database governance](#database-governance)) |
+| `sqlalchemy_engine` | `Engine` | `None` | Accepted for compatibility; no longer needed (see [Database governance](#database-governance)) |
 
 ---
 
@@ -341,6 +342,8 @@ When a policy returns `REQUIRE_APPROVAL`, the agent pauses and polls OpenBox unt
 **On rejection:** `ApprovalRejectedError` is raised → re-raised as `GovernanceHaltError`.
 **On expiry:** `ApprovalExpiredError` is raised → re-raised as `GovernanceHaltError`.
 
+**At the start of a turn:** the `SignalReceived` (the user prompt), `WorkflowStarted` and pre-screen `LLMStarted` verdicts are enforced before the agent runs. `BLOCK` and `HALT` stop the turn. A `REQUIRE_APPROVAL` waits there, before any model or tool call; an approval resumes the same turn once, and a rejection or expiry raises `GovernanceHaltError`. The prompt's text is read from multimodal content too; a prompt with no text (an image only) sends the agent state as the `SignalReceived` input instead. When a turn stops after `WorkflowStarted`, the SDK sends a closing `WorkflowCompleted(failed)`; if Core cannot take it, a warning is logged and the stop is still raised.
+
 The HITL retry loop supports multiple approval rounds — if a tool triggers multiple governance hooks (e.g. httpx + file I/O), each gets its own approval cycle.
 
 #### Conflict with DeepAgents `interrupt_on`
@@ -365,7 +368,7 @@ agent = create_deep_agent(model="gpt-4o-mini", tools=[...], interrupt_on=["task"
 
 Behavior Rules detect patterns across tool call sequences within a session — rate limits, unusual sequences, repeated high-risk dispatches. They're configured in the dashboard and enforced by the OpenBox Activity Governance Engine (AGE).
 
-The SDK instruments `httpx` at startup (one-time idempotent patch). Any `httpx` call a tool makes is captured as a span and attached to that tool's `ToolCompleted` event.
+The SDK instruments HTTP clients when the middleware is created. Each HTTP call a tool makes (a subagent's included, under its `task` call) is sent to Core as a hook evaluation of that tool's activity.
 
 ---
 
@@ -422,24 +425,7 @@ pip install opentelemetry-instrumentation-psycopg2     # PostgreSQL
 pip install opentelemetry-instrumentation-sqlalchemy    # SQLAlchemy ORM
 ```
 
-**Important: initialization order.** If your database connection or SQLAlchemy engine is created **before** `create_openbox_middleware()`, pass the engine explicitly:
-
-```python
-from langchain_community.utilities import SQLDatabase
-
-# Engine created here (before middleware)
-db = SQLDatabase.from_uri("sqlite:///Chinook.db")
-
-# Pass engine so the SDK can instrument it retroactively
-middleware = create_openbox_middleware(
-    api_url=os.environ["OPENBOX_URL"],
-    api_key=os.environ["OPENBOX_API_KEY"],
-    agent_name="TextToSQL",
-    sqlalchemy_engine=db._engine,  # <-- instrument existing engine
-)
-```
-
-Without `sqlalchemy_engine=`, only engines created **after** middleware initialization are instrumented.
+SQLAlchemy is governed for every `Engine`, including engines created **before** `create_openbox_middleware()` (for example `SQLDatabase.from_uri()`), so the order does not matter. The `sqlalchemy_engine=` option is still accepted but no longer needed.
 
 ---
 
@@ -481,6 +467,12 @@ except ApprovalExpiredError as e:
 | `ApprovalRejectedError` | A human explicitly rejected a `REQUIRE_APPROVAL` decision |
 | `ApprovalExpiredError` | HITL approval expired server-side |
 | `OpenBoxAuthError` | API key is invalid or unauthorized |
+
+**When Core refuses or cannot answer.** These rules come from `openbox-langgraph-sdk-python`, which sends every governance request:
+- A refusal (HTTP 401, 402 or 403, or a body with `refusal: true`) always blocks with `GovernanceBlockedError`, whatever `on_api_error` says, and is not retried. The error carries Core's message and reason, and the upgrade link when Core sends one.
+- A 2xx reply with no valid verdict blocks under every `on_api_error`.
+- A failure to obtain or attach credentials blocks.
+- An outage (5xx, timeout, network error) is retried within the timeout, then follows `on_api_error`. Every `fail_open` continuation is logged at ERROR.
 
 ---
 
@@ -566,12 +558,6 @@ A rule like "block if `search_web` exceeds 10 calls per session" only counts dir
 - Rate-limiting `task` dispatches per subagent type (e.g. researcher called more than 5 times)
 - Rate-limiting total subagent dispatches
 - Detecting unusual outer-agent tool sequences
-
----
-
-### HTTP spans are captured for outer agent tools only
-
-The `httpx` instrumentation captures calls made during outer agent tool execution. HTTP calls inside subagent tool bodies run in a separate async context and are not captured as spans on the `task` `ToolCompleted`.
 
 ---
 
