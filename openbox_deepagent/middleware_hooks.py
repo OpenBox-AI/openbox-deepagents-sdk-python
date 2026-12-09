@@ -10,13 +10,17 @@ Each function implements one middleware hook, mapping to governance events:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 import time
 import uuid
+import weakref
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from openbox_core.context import activity_scope
+from openbox_core.otel.propagation import install_context_propagating_executor
 from openbox_langgraph.activity_context_binding import build_activity_context
 from openbox_langgraph.client import telemetry_only
 from openbox_langgraph.errors import (
@@ -396,6 +400,33 @@ def _first_call_for_prompt(messages: Any) -> bool:
 # Helper: bind the activity for hook governance inside the call
 # ═══════════════════════════════════════════════════════════════════
 
+_propagating_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+_propagating_loops_lock = threading.Lock()
+
+
+def _propagate_context_into_default_executor() -> None:
+    """Make ``loop.run_in_executor(None, ...)`` threads see the bound activity.
+
+    A tool that offloads a blocking call to the loop's default executor runs
+    it in a thread that copies no ContextVars, so its hook would find no
+    activity and be skipped. The base SDK installs a context-propagating
+    default executor only on a loop running when instrumentation is installed,
+    which a middleware built at import time never has: install it once per
+    loop here. It replaces the loop's default executor.
+    """
+    loop = asyncio.get_running_loop()
+    with _propagating_loops_lock:
+        try:
+            if loop in _propagating_loops:
+                return
+            install_context_propagating_executor()
+            _propagating_loops.add(loop)
+        except TypeError:  # ponytail: a loop without weak references is not tracked
+            _logger.warning(
+                "[OpenBox] cannot track %r: run_in_executor(None, ...) calls inside tools "
+                "may not be governed; use asyncio.to_thread", type(loop).__name__,
+            )
+
 async def _run_in_activity(
     mw: OpenBoxMiddleware,
     turn: dict[str, Any],
@@ -421,6 +452,7 @@ async def _run_in_activity(
     store = mw._context_store
     if store is None:
         return await handler(request)
+    _propagate_context_into_default_executor()
     ctx = build_activity_context(
         config=mw._config,
         workflow_id=turn["workflow_id"],

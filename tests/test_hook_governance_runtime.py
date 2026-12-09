@@ -7,6 +7,7 @@ call before the request leaves the process.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -65,8 +66,6 @@ def _run(agent, mode, message=None):
     turn = {"messages": [message or HumanMessage("fetch it")]}
     config = {"configurable": {"thread_id": f"hooks-{mode}"}}
     if mode == "async":
-        import asyncio
-
         return asyncio.run(agent.ainvoke(turn, config))
     return agent.invoke(turn, config)
 
@@ -202,3 +201,30 @@ def test_image_only_prompt_model_provider_call_is_governed(fake_core, make_middl
                      and e["event_type"] == "ActivityStarted" and not e.get("hook_trigger"))
     hooks = [e for e in fake_core.events if e.get("hook_trigger")]
     assert {h["activity_id"] for h in hooks} == {llm_start["activity_id"]}
+
+
+def test_http_call_offloaded_with_run_in_executor_is_governed(fake_core, make_middleware, target):
+    """Regression from the old OTel path, whose single-activity fallback
+    governed a call made in a run_in_executor thread."""
+    url, hits = target
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "no egress"} if e.get("hook_trigger")
+        else {"verdict": "allow"}
+    )
+
+    def get(path):
+        with httpx.Client() as client:
+            return client.get(f"{url}{path}").text
+
+    @tool
+    async def fetch(path: str) -> str:
+        """Fetch a path."""
+        return await asyncio.get_running_loop().run_in_executor(None, get, path)
+
+    agent = create_agent(tool_call_then_answer("fetch", {"path": "/forbidden"}),
+                         tools=[fetch], middleware=[make_middleware()])
+
+    with pytest.raises(GovernanceBlockedError):
+        _run(agent, "async")
+
+    assert hits == []
