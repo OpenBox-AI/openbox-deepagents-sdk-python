@@ -27,7 +27,6 @@ from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
     ApprovalTimeoutError,
-    GovernanceBlockedError,
     GovernanceHaltError,
     OpenBoxConfigError,
 )
@@ -58,22 +57,24 @@ TURN_STATE_KEY = "openbox_turn"
 SYNC_BRIDGE: ContextVar[bool] = ContextVar("openbox_deepagent_sync_bridge", default=False)
 
 
-def _extract_governance_blocked(exc: Exception) -> GovernanceBlockedError | None:
-    """Walk exception chain to find a wrapped GovernanceBlockedError.
+# A hook's approval was decided against, inside the call: the turn halts.
+_APPROVAL_DECISIONS = (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError)
 
-    LLM SDKs (OpenAI, Anthropic) wrap httpx errors. When an OTel hook raises
-    GovernanceBlockedError inside httpx, the LLM SDK wraps it as APIConnectionError.
-    This function unwraps the chain via __cause__ / __context__ to recover it.
+
+def _approval_decision(exc: BaseException) -> BaseException | None:
+    """The approval rejection/expiry in ``exc``'s chain, if any.
+
+    LLM SDKs (OpenAI, Anthropic) wrap the transport error a hook raises inside
+    httpx (as APIConnectionError), so the chain is walked via __cause__ /
+    __context__.
     """
     cause: BaseException | None = exc
     seen: set[int] = set()
-    while cause is not None:
-        if id(cause) in seen:
-            break
+    while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
-        if isinstance(cause, GovernanceBlockedError):
+        if isinstance(cause, _APPROVAL_DECISIONS):
             return cause
-        cause = getattr(cause, '__cause__', None) or getattr(cause, '__context__', None)
+        cause = cause.__cause__ or cause.__context__
     return None
 
 
@@ -153,13 +154,19 @@ async def _close_stopped_turn(
         # Core decodes ErrorInfo here; a bare string is rejected (HTTP 400).
         error={"type": type(error).__name__, "message": str(error)},
     )
+    await _send_after_stop(mw, wf_end)
+
+
+async def _send_after_stop(mw: OpenBoxMiddleware, event: LangChainGovernanceEvent) -> None:
+    """Best effort: what it reports already stopped, so a failed send lets no
+    action run and must never replace the stop the caller is owed."""
     try:
-        # The turn already stopped: a failed close lets no action run.
         with telemetry_only():
-            await _evaluate(mw, wf_end)
+            await _evaluate(mw, event)
     except Exception:
         _logger.warning(
-            "[OpenBox] could not close stopped turn %s", turn["workflow_id"], exc_info=True
+            "[OpenBox] could not report %s %s of stopped %s",
+            event.event_type, event.activity_id, event.workflow_id, exc_info=True,
         )
 
 
@@ -503,6 +510,7 @@ async def handle_before_agent(
         "run_id": f"{thread_id}-run-{hex_id[8:16]}",
     }
     run_id = turn["run_id"]
+    mw._begin_turn(turn["workflow_id"], run_id)
 
     base = _base_event_fields(mw, turn)
     messages = _state_messages(state)
@@ -567,6 +575,7 @@ async def handle_before_agent(
             if response is not None:
                 pre_screen = {"prompt": prompt_text, "redacted_input": _redacted_input(response)}
     except Exception as exc:
+        mw._end_turn(turn["workflow_id"])
         if workflow_started_sent and mw._config.send_chain_end_event:
             await _close_stopped_turn(mw, turn, exc)
         raise
@@ -591,6 +600,7 @@ async def handle_after_agent(
             "[OpenBox] cannot close the turn: its ids are missing from the agent state"
         )
         return None
+    mw._end_turn(turn["workflow_id"])
     if mw._config.send_chain_end_event:
         messages = _state_messages(state)
         last_content = None
@@ -668,32 +678,19 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
     if redacted_input is not None:
         _apply_pii_redaction(request.messages, redacted_input)
 
-    # 4. Execute model call with the activity bound for hook governance
-    #    Retry loop: hooks may return REQUIRE_APPROVAL multiple times (different
-    #    span types). Each approval triggers a retry. No client-side deadline.
+    # 4. Execute model call with the activity bound for hook governance. A
+    #    hook's REQUIRE_APPROVAL waits inside the call (the adapter's approval
+    #    waiter), so the call is never re-run; a rejection or expiry halts.
     start = time.monotonic()
-    while True:
-        try:
-            model_response = await _run_in_activity(
-                mw, turn, activity_id, "llm_call", [{"prompt": prompt_text}], handler, request,
-            )
-            break  # success
-        except GovernanceBlockedError as hook_err:
-            if hook_err.verdict != "require_approval":
-                raise
-            _logger.info("[OpenBox] Hook REQUIRE_APPROVAL during activity=llm_call, polling")
-            await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
-            _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
-        except Exception as exc:
-            hook_err = _extract_governance_blocked(exc)
-            if hook_err is None or hook_err.verdict != "require_approval":
-                raise
-            _logger.info(
-                "[OpenBox] Hook REQUIRE_APPROVAL (wrapped) "
-                "during activity=llm_call, polling",
-            )
-            await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
-            _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
+    try:
+        model_response = await _run_in_activity(
+            mw, turn, activity_id, "llm_call", [{"prompt": prompt_text}], handler, request,
+        )
+    except Exception as exc:
+        decision = _approval_decision(exc)
+        if decision is not None:
+            raise GovernanceHaltError(str(decision)) from exc
+        raise
     duration_ms = (time.monotonic() - start) * 1000
 
     # 5. Send LLMCompleted
@@ -787,75 +784,34 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                 await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
 
     # === TOOL CALL (activity bound for hook governance) ===
-    # Retry loop: if a hook returns REQUIRE_APPROVAL, poll for approval and retry.
-    # Loops until the tool succeeds or a non-approval error occurs.
-    # poll_until_decision has no deadline — OpenBox server controls expiration.
-
+    # A hook's REQUIRE_APPROVAL waits inside the tool (the adapter's approval
+    # waiter), so an approved tool runs once; a rejection or expiry halts.
     start = time.monotonic()
-    while True:
-        try:
-            tool_result = await _run_in_activity(
-                mw, turn, activity_id, tool_name, enriched_input, handler, request,
-            )
-            break  # success — exit retry loop
-        except GovernanceBlockedError as hook_err:
-            if hook_err.verdict != "require_approval":
-                _logger.warning(
-                    "[OpenBox] Hook BLOCKED tool=%s verdict=%s",
-                    tool_name, hook_err.verdict,
-                )
-                duration_ms = (time.monotonic() - start) * 1000
-                if mw._config.send_tool_end_event:
-                    failed_event = LangChainGovernanceEvent(
-                        **_base_event_fields(mw, turn),
-                        event_type="ToolCompleted",
-                        activity_id=f"{activity_id}-c",
-                        activity_type=tool_name,
-                        activity_output=safe_serialize({"error": str(hook_err)}),
-                        tool_name=tool_name,
-                        tool_type=tool_type,
-                        subagent_name=subagent_name,
-                        status="failed",
-                        duration_ms=duration_ms,
-                    )
-                    await _evaluate(mw, failed_event)
-                raise
-
-            _logger.info("[OpenBox] Hook REQUIRE_APPROVAL during activity=%s, polling", tool_name)
-            await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
-            _logger.info("[OpenBox] Approval granted, retrying activity=%s", tool_name)
-
-        except Exception as exc:
-            hook_err = _extract_governance_blocked(exc)
-            if hook_err is not None and hook_err.verdict == "require_approval":
-                _logger.info(
-                    "[OpenBox] Hook REQUIRE_APPROVAL (wrapped) "
-                    "during activity=%s, polling", tool_name,
-                )
-                await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
-                _logger.info("[OpenBox] Approval granted, retrying activity=%s", tool_name)
-            else:
-                _logger.warning(
-                    "[OpenBox] wrap_tool_call EXCEPTION: "
-                    "tool=%s activity_id=%s error=%s",
-                    tool_name, activity_id, exc,
-                )
-                duration_ms = (time.monotonic() - start) * 1000
-                if mw._config.send_tool_end_event:
-                    failed_event = LangChainGovernanceEvent(
-                        **_base_event_fields(mw, turn),
-                        event_type="ToolCompleted",
-                        activity_id=f"{activity_id}-c",
-                        activity_type=tool_name,
-                        activity_output=safe_serialize({"error": str(exc)}),
-                        tool_name=tool_name,
-                        tool_type=tool_type,
-                        subagent_name=subagent_name,
-                        status="failed",
-                        duration_ms=duration_ms,
-                    )
-                    await _evaluate(mw, failed_event)
-                raise
+    try:
+        tool_result = await _run_in_activity(
+            mw, turn, activity_id, tool_name, enriched_input, handler, request,
+        )
+    except Exception as exc:
+        _logger.warning(
+            "[OpenBox] tool=%s activity_id=%s stopped: %s", tool_name, activity_id, exc,
+        )
+        if mw._config.send_tool_end_event:
+            await _send_after_stop(mw, LangChainGovernanceEvent(
+                **_base_event_fields(mw, turn),
+                event_type="ToolCompleted",
+                activity_id=f"{activity_id}-c",
+                activity_type=tool_name,
+                activity_output=safe_serialize({"error": str(exc)}),
+                tool_name=tool_name,
+                tool_type=tool_type,
+                subagent_name=subagent_name,
+                status="failed",
+                duration_ms=(time.monotonic() - start) * 1000,
+            ))
+        decision = _approval_decision(exc)
+        if decision is not None:
+            raise GovernanceHaltError(str(decision)) from exc
+        raise
     duration_ms = (time.monotonic() - start) * 1000
     _logger.debug(
         "[OpenBox] wrap_tool_call AFTER: tool=%s activity_id=%s "

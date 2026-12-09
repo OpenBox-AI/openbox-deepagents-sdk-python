@@ -22,6 +22,7 @@ import concurrent.futures
 import contextvars
 import logging
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
@@ -33,6 +34,7 @@ from langchain.agents.middleware.types import (
 )
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from openbox_core.instrumentation.shared import get_hook_runtime
+from openbox_langgraph.activity_approval import ActivityApprovalWaiter
 from openbox_langgraph.client import GovernanceClient
 from openbox_langgraph.config import GovernanceConfig, get_global_config, merge_config
 from openbox_langgraph.core_runtime import create_core_runtime
@@ -130,9 +132,19 @@ def _process_core_runtime(config: GovernanceConfig, gc: Any) -> OpenBoxRuntime:
             workload_private_key=gc.workload_private_key,
             extra_ignored_urls={gc.api_url},
         )
+        # A hook's REQUIRE_APPROVAL waits in place, inside the governed call, as
+        # in the LangGraph handler: an approved call is resumed, never re-run.
+        # ponytail: the waiter polls at the hitl interval of the middleware that
+        # built the runtime.
+        runtime.adapter.approval_waiter = ActivityApprovalWaiter(runtime.client, config.hitl)
         published = get_hook_runtime()
         _shared_runtime = (settings, runtime, published if published is not before else None)
         return runtime
+
+
+# ponytail: a turn whose run raised past the middleware never reaches
+# after_agent, so its approval turn is ended when this many newer turns began.
+_MAX_OPEN_TURNS = 10_000
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -200,6 +212,41 @@ class OpenBoxMiddleware(AgentMiddleware):
         # Reusable thread pool for sync-to-async bridge (avoids per-call overhead).
         # Per-turn state lives in the agent state (OpenBoxTurnState), never here.
         self._sync_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+        # Workflow ids with an open approval turn, oldest first.
+        self._open_turns: OrderedDict[str, None] = OrderedDict()
+        self._open_turns_lock = threading.Lock()
+
+    # ─────────────────────────────────────────────────────────────
+    # Approval turns (hook approvals wait in place)
+    # ─────────────────────────────────────────────────────────────
+
+    def _approval_waiter(self) -> ActivityApprovalWaiter | None:
+        adapter = getattr(self._core_runtime, "adapter", None)
+        return getattr(adapter, "approval_waiter", None)
+
+    def _begin_turn(self, workflow_id: str, run_id: str) -> None:
+        """Hook approvals of this turn may wait from now on."""
+        waiter = self._approval_waiter()
+        if waiter is None:
+            return
+        waiter.begin_turn(workflow_id, run_id)
+        with self._open_turns_lock:
+            self._open_turns[workflow_id] = None
+            stale = []
+            while len(self._open_turns) > _MAX_OPEN_TURNS:
+                stale.append(self._open_turns.popitem(last=False)[0])
+        for old in stale:
+            waiter.end_turn(old)
+
+    def _end_turn(self, workflow_id: str) -> None:
+        """Wake and refuse any approval wait still open in this turn."""
+        waiter = self._approval_waiter()
+        if waiter is None:
+            return
+        with self._open_turns_lock:
+            self._open_turns.pop(workflow_id, None)
+        waiter.end_turn(workflow_id)
 
     # ─────────────────────────────────────────────────────────────
     # Tool classification (ported from langgraph_handler.py)
@@ -293,21 +340,25 @@ class OpenBoxMiddleware(AgentMiddleware):
 
     def wrap_model_call(self, request: ModelRequest, handler) -> Any:
         """Sync LLM governance. The sync model call runs inside the async
-        governance handler, so the activity it binds reaches the call's hooks."""
+        governance handler, so the activity it binds reaches the call's hooks.
+        It runs in a worker thread with a copy of that context: a hook approval
+        inside it waits there, off the bridge's event-loop thread."""
         from openbox_deepagent.middleware_hooks import handle_wrap_model_call
 
         async def async_handler(req):
-            return handler(req)
+            return await asyncio.to_thread(handler, req)
 
         return self._run_async(handle_wrap_model_call(self, request, async_handler))
 
     def wrap_tool_call(self, request: ToolCallRequest, handler) -> Any:
         """Sync tool governance. The sync tool runs inside the async governance
-        handler, so the activity it binds reaches the tool's hooks."""
+        handler, so the activity it binds reaches the tool's hooks. It runs in
+        a worker thread with a copy of that context: a hook approval inside it
+        waits there, off the bridge's event-loop thread."""
         from openbox_deepagent.middleware_hooks import handle_wrap_tool_call
 
         async def async_handler(req):
-            return handler(req)
+            return await asyncio.to_thread(handler, req)
 
         return self._run_async(handle_wrap_tool_call(self, request, async_handler))
 

@@ -672,11 +672,13 @@ class TestActivityBinding:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Hook-level HITL retry tests
+# Hook approvals wait in place: the governed call is never re-run
 # ═══════════════════════════════════════════════════════════════════
 
-class TestHookHITLRetry:
-    """Tests for REQUIRE_APPROVAL from OTel hooks (httpx/file/DB spans)."""
+class TestHookApproval:
+    """A hook's REQUIRE_APPROVAL waits inside the call (the adapter's approval
+    waiter). What reaches the middleware is a stop, never a reason to re-run
+    the tool or the model call."""
 
     @pytest.fixture
     def tool_request(self):
@@ -684,155 +686,6 @@ class TestHookHITLRetry:
         req.state = _turn_state()
         req.tool_call = {"name": "search_web", "args": {"query": "test"}, "id": "call_1"}
         return req
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_polls_and_retries(self, middleware, tool_request):
-        """REQUIRE_APPROVAL from hook → poll → approval → retry tool."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        success_result = MagicMock(content="Search results")
-
-        # First call raises REQUIRE_APPROVAL, second succeeds
-        call_count = 0
-
-        async def mock_otel_context(*_args):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-            return success_result
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock) as mock_poll:
-            result = await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        assert result is success_result
-        assert call_count == 2
-        mock_poll.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_rejected(self, middleware, tool_request):
-        """REQUIRE_APPROVAL → poll → rejected → GovernanceHaltError."""
-        from openbox_langgraph.errors import (
-            ApprovalRejectedError,
-            GovernanceBlockedError,
-            GovernanceHaltError,
-        )
-
-
-        async def mock_otel_context(*_args):
-            raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalRejectedError("Rejected by reviewer")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_expired(self, middleware, tool_request):
-        """REQUIRE_APPROVAL → poll → expired → GovernanceHaltError."""
-        from openbox_langgraph.errors import (
-            ApprovalExpiredError,
-            GovernanceBlockedError,
-            GovernanceHaltError,
-        )
-
-
-        async def mock_otel_context(*_args):
-            raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalExpiredError("Approval expired")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-    @pytest.mark.asyncio
-    async def test_hook_block_verdict_still_propagates(self, middleware, tool_request):
-        """BLOCK from hook → propagates as GovernanceBlockedError, not caught by retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-
-        async def mock_otel_context(*_args):
-            raise GovernanceBlockedError("block", "Blocked by policy", "https://api.com")
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context):
-            with pytest.raises(GovernanceBlockedError):
-                await handle_wrap_tool_call(middleware, tool_request, AsyncMock())
-
-        # Should have sent ToolCompleted(failed)
-        calls = middleware._client.evaluate_event.call_args_list
-        event_types = [c[0][0].event_type for c in calls]
-        assert "ToolCompleted" in event_types
-
-    @pytest.mark.asyncio
-    async def test_hook_require_approval_clears_abort_flag(self, middleware, tool_request):
-        """Abort flag cleared before retry so subsequent hooks don't short-circuit."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        store = middleware._context_store
-        aborted_on_retry = []
-
-        async def tool(req):
-            ctx = store.current_activity_context()
-            if not aborted_on_retry:
-                aborted_on_retry.append(None)
-                store.mark_activity_aborted(ctx.workflow_id, ctx.activity_id)  # hook stop
-                raise GovernanceBlockedError("require_approval", "Approval needed", "file:///x")
-            aborted_on_retry.append(store.is_activity_aborted(ctx.workflow_id, ctx.activity_id))
-            return MagicMock(content="ok")
-
-        with patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            await handle_wrap_tool_call(middleware, tool_request, tool)
-
-        assert aborted_on_retry == [None, False]
-
-    @pytest.mark.asyncio
-    async def test_wrapped_require_approval_polls_and_retries(self, middleware):
-        """Wrapped GovernanceBlockedError (e.g. subagent LLM → OpenAI SDK) → poll → retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-        success_result = MagicMock(content="Task completed")
-        req = MagicMock()
-        req.state = _turn_state()
-        req.tool_call = {
-            "name": "task",
-            "args": {"description": "Research AI", "subagent_type": "researcher"},
-            "id": "c1",
-        }
-
-        # First call raises wrapped error, second succeeds
-        gov_err = GovernanceBlockedError("require_approval", "Approval needed", "https://api.openai.com")
-        wrapped_err = RuntimeError("Connection error.")
-        wrapped_err.__cause__ = gov_err
-
-        mock_otel = AsyncMock(side_effect=[wrapped_err, success_result])
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity", mock_otel), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock) as mock_poll:
-            result = await handle_wrap_tool_call(middleware, req, AsyncMock())
-
-        assert result is success_result
-        assert mock_otel.call_count == 2
-        mock_poll.assert_called_once()
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Hook-level HITL retry in model call tests
-# ═══════════════════════════════════════════════════════════════════
-
-class TestModelCallHookHITLRetry:
-    """Tests for REQUIRE_APPROVAL from OTel hooks during LLM calls."""
 
     @pytest.fixture
     def model_request(self):
@@ -842,104 +695,111 @@ class TestModelCallHookHITLRetry:
         req.model = MagicMock(__str__=lambda self: "gpt-4o-mini")
         return req
 
-    @pytest.fixture
-    def model_response(self):
-        resp = MagicMock()
-        resp.message = MagicMock(
-            content="AI is artificial intelligence.",
-            response_metadata={"model_name": "gpt-4o-mini"},
-            usage_metadata={"input_tokens": 10, "output_tokens": 20},
-            tool_calls=[],
+    @pytest.mark.asyncio
+    async def test_runtime_carries_the_approval_waiter(self):
+        from openbox_langgraph.activity_approval import ActivityApprovalWaiter
+
+        mw = create_openbox_middleware(
+            api_url="http://localhost:1", api_key="obx_test_waiter", validate=False,
         )
-        return resp
+        try:
+            assert isinstance(mw._core_runtime.adapter.approval_waiter, ActivityApprovalWaiter)
+        finally:
+            mw._core_runtime.close()
 
     @pytest.mark.asyncio
-    async def test_direct_require_approval_polls_and_retries(
-        self, middleware, model_request, model_response,
-    ):
-        """Direct GovernanceBlockedError(require_approval) → poll → retry LLM call."""
+    async def test_unresolved_hook_approval_stops_the_tool_once(self, middleware, tool_request):
+        """Without a waiter the adapter raises the pending approval: the tool
+        is not re-run and nothing is polled."""
         from openbox_langgraph.errors import GovernanceBlockedError
 
+        tool = AsyncMock(side_effect=[
+            GovernanceBlockedError("require_approval", "Needs approval", "https://api.com"),
+            MagicMock(content="a re-run"),
+        ])
+        with patch("openbox_deepagent.middleware_hooks.poll_until_decision",
+                   new_callable=AsyncMock) as poll:
+            with pytest.raises(GovernanceBlockedError):
+                await handle_wrap_tool_call(middleware, tool_request, tool)
 
-        call_count = 0
+        assert tool.await_count == 1
+        poll.assert_not_called()
+        failed = middleware._client.evaluate_event.call_args_list[-1][0][0]
+        assert (failed.event_type, failed.status) == ("ToolCompleted", "failed")
 
-        async def mock_otel_context(*_args):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise GovernanceBlockedError("require_approval", "Needs approval", "https://api.openai.com")
-            return model_response
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            result = await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-        assert call_count == 2
-        assert result is model_response
-
+    @pytest.mark.parametrize("decision", ["rejected", "expired", "wrapped"])
     @pytest.mark.asyncio
-    async def test_wrapped_require_approval_polls_and_retries(
-        self, middleware, model_request, model_response,
+    async def test_rejected_or_expired_hook_approval_halts(
+        self, middleware, tool_request, decision,
     ):
-        """Wrapped GovernanceBlockedError (e.g. inside APIConnectionError) → poll → retry."""
-        from openbox_langgraph.errors import GovernanceBlockedError
-
-
-        call_count = 0
-
-        async def mock_otel_context(*_args):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Simulate OpenAI SDK wrapping: raise SomeError from GovernanceBlockedError
-                gov_err = GovernanceBlockedError("require_approval", "Approval needed", "https://api.openai.com")
-                raise RuntimeError("Connection error.") from gov_err
-            return model_response
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock):
-            result = await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-        assert call_count == 2
-        assert result is model_response
-
-    @pytest.mark.asyncio
-    async def test_wrapped_non_governance_error_propagates(self, middleware, model_request):
-        """Non-governance error wrapped → propagates as-is."""
-
-        async def mock_otel_context(*_args):
-            raise RuntimeError("Actual connection error")
-
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context):
-            with pytest.raises(RuntimeError, match="Actual connection error"):
-                await handle_wrap_model_call(middleware, model_request, AsyncMock())
-
-    @pytest.mark.asyncio
-    async def test_wrapped_require_approval_rejected(self, middleware, model_request):
-        """Wrapped REQUIRE_APPROVAL → poll → rejected → GovernanceHaltError."""
         from openbox_langgraph.errors import (
+            ApprovalExpiredError,
             ApprovalRejectedError,
-            GovernanceBlockedError,
             GovernanceHaltError,
         )
 
+        error = {
+            "rejected": ApprovalRejectedError("Rejected by reviewer"),
+            "expired": ApprovalExpiredError("Approval expired"),
+        }.get(decision)
+        if error is None:  # an LLM SDK wraps the transport error
+            error = RuntimeError("Connection error.")
+            error.__cause__ = ApprovalRejectedError("Rejected by reviewer")
+        tool = AsyncMock(side_effect=error)
 
-        async def mock_otel_context(*_args):
-            gov_err = GovernanceBlockedError("require_approval", "Needs approval", "https://api.openai.com")
-            raise RuntimeError("Connection error.") from gov_err
+        with pytest.raises(GovernanceHaltError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+        assert tool.await_count == 1
+        failed = middleware._client.evaluate_event.call_args_list[-1][0][0]
+        assert (failed.event_type, failed.status) == ("ToolCompleted", "failed")
 
-        with patch("openbox_deepagent.middleware_hooks._run_in_activity",
-                    side_effect=mock_otel_context), \
-             patch("openbox_deepagent.middleware_hooks.poll_until_decision",
-                    new_callable=AsyncMock,
-                    side_effect=ApprovalRejectedError("Rejected")):
-            with pytest.raises(GovernanceHaltError):
-                await handle_wrap_model_call(middleware, model_request, AsyncMock())
+    @pytest.mark.asyncio
+    async def test_hook_block_propagates(self, middleware, tool_request):
+        from openbox_langgraph.errors import GovernanceBlockedError
+
+        tool = AsyncMock(side_effect=GovernanceBlockedError(
+            "block", "Blocked by policy", "https://api.com",
+        ))
+        with pytest.raises(GovernanceBlockedError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+        event_types = [c[0][0].event_type for c in middleware._client.evaluate_event.call_args_list]
+        assert "ToolCompleted" in event_types
+
+    @pytest.mark.asyncio
+    async def test_failed_completion_never_replaces_the_stop(self, middleware, tool_request):
+        from openbox_langgraph.errors import GovernanceBlockedError, OpenBoxNetworkError
+
+        middleware._client.evaluate_event = AsyncMock(side_effect=[
+            GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # ToolStarted
+            OpenBoxNetworkError("Core down"),  # ToolCompleted(failed)
+        ])
+        tool = AsyncMock(side_effect=GovernanceBlockedError("block", "no", "https://api.com"))
+        with pytest.raises(GovernanceBlockedError):
+            await handle_wrap_tool_call(middleware, tool_request, tool)
+
+    @pytest.mark.parametrize("decision", ["rejected", "wrapped"])
+    @pytest.mark.asyncio
+    async def test_rejected_hook_approval_in_a_model_call_halts(
+        self, middleware, model_request, decision,
+    ):
+        from openbox_langgraph.errors import ApprovalRejectedError, GovernanceHaltError
+
+        error = ApprovalRejectedError("Rejected by reviewer")
+        if decision == "wrapped":
+            wrapped = RuntimeError("Connection error.")
+            wrapped.__cause__ = error
+            error = wrapped
+        model = AsyncMock(side_effect=error)
+
+        with pytest.raises(GovernanceHaltError):
+            await handle_wrap_model_call(middleware, model_request, model)
+        assert model.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_other_model_call_errors_propagate_as_is(self, middleware, model_request):
+        model = AsyncMock(side_effect=RuntimeError("Actual connection error"))
+        with pytest.raises(RuntimeError, match="Actual connection error"):
+            await handle_wrap_model_call(middleware, model_request, model)
 
 
 # ═══════════════════════════════════════════════════════════════════

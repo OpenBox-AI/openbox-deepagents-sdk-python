@@ -260,3 +260,58 @@ def test_a_middleware_that_cannot_share_the_hook_runtime_is_refused(fake_core, m
 
     with pytest.raises(OpenBoxConfigError, match="already armed"):
         make_middleware(on_api_error="fail_closed")
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_hook_approval_resumes_the_tool_once(fake_core, make_middleware, target, mode):
+    """Pre-existing: an approved hook re-ran the whole tool, so its work before
+    the gated call (a payment written to a database, say) ran twice. The call
+    now waits in place, and a rejection halts it before it is sent."""
+    from openbox_langgraph.errors import GovernanceHaltError
+
+    url, hits = target
+    payments = []
+
+    def pay_sync(amount: int) -> str:
+        """Record a payment, then notify."""
+        payments.append(amount)
+        with httpx.Client() as client:
+            return client.get(f"{url}/notify").text
+
+    async def pay_async(amount: int) -> str:
+        """Record a payment, then notify."""
+        payments.append(amount)
+        async with httpx.AsyncClient() as client:
+            return (await client.get(f"{url}/notify")).text
+
+    pay = tool("pay")(pay_sync if mode == "sync" else pay_async)
+
+    def run(decision):
+        payments.clear()
+        hits.clear()
+        fake_core.polls.clear()
+        gated = []
+
+        def evaluate(e):
+            # The first start of the gated call needs approval; a re-run would
+            # be allowed (Core caches the grant), so it would run the tool twice.
+            if e.get("hook_trigger") and e["spans"][0].get("stage") != "completed":
+                gated.append(e)
+                if len(gated) == 1:
+                    return {"verdict": "require_approval", "reason": "notify needs approval"}
+            return {"verdict": "allow"}
+
+        fake_core.evaluate = evaluate
+        fake_core.approval = lambda _p: (
+            decision if len(fake_core.polls) > 1 else {"verdict": "require_approval"}
+        )
+        agent = create_agent(tool_call_then_answer("pay", {"amount": 100}), tools=[pay],
+                             middleware=[make_middleware()])
+        _run(agent, mode)
+
+    run({"verdict": "allow"})
+    assert (payments, hits) == ([100], ["/notify"])
+
+    with pytest.raises(GovernanceHaltError):
+        run({"verdict": "halt", "reason": "no"})
+    assert (payments, hits) == ([100], [])
