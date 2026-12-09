@@ -9,7 +9,9 @@ so "nothing ran" is observed, not inferred.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import threading
 
 import pytest
 from langchain.agents import create_agent
@@ -285,3 +287,83 @@ def test_outage_fails_open_with_an_error_log(fake_core, make_middleware, caplog)
     assert agent.notes == ["hi"]
     assert any("database unavailable" in r.getMessage() for r in caplog.records
                if r.levelno == logging.ERROR)
+
+
+# ── Each turn keeps its own ids ───────────────────────────────────
+
+def test_concurrent_turns_keep_their_own_ids_and_close_once(fake_core, make_middleware):
+    """Turn A waits on an entry approval while turn B runs to the end on the
+    same middleware. Every event of each turn carries that turn's ids, and
+    each turn is closed exactly once."""
+    middleware = make_middleware()
+    ids_of = {}
+    b_closed = threading.Event()
+
+    def evaluate(e):
+        if e["event_type"] == "SignalReceived":
+            ids_of[e["signal_args"][0]] = (e["workflow_id"], e["run_id"])
+            if e["signal_args"] == ["turn A"]:
+                return PENDING
+        if (e["event_type"], (e["workflow_id"], e["run_id"])) == (
+            "WorkflowCompleted", ids_of.get("turn B"),
+        ):
+            b_closed.set()
+        return {"verdict": "allow"}
+
+    fake_core.evaluate = evaluate
+    fake_core.approval = lambda _p: {"verdict": "allow"} if b_closed.is_set() else PENDING
+
+    def graph(answer):
+        return create_agent(ScriptedModel(messages=iter([AIMessage(content=answer)])),
+                            tools=[], middleware=[middleware])
+
+    async def both():
+        a = asyncio.create_task(graph("answer A").ainvoke(
+            {"messages": [HumanMessage("turn A")]}, {"configurable": {"thread_id": "A"}}))
+        while "turn A" not in ids_of:
+            await asyncio.sleep(0.01)
+        await graph("answer B").ainvoke(
+            {"messages": [HumanMessage("turn B")]}, {"configurable": {"thread_id": "B"}})
+        await asyncio.wait_for(a, 10)
+
+    asyncio.run(both())
+
+    for turn, answer in (("turn A", "answer A"), ("turn B", "answer B")):
+        workflow_id, run_id = ids_of[turn]
+        events = [e for e in fake_core.events if e["workflow_id"] == workflow_id]
+        assert {e["run_id"] for e in events} == {run_id}
+        assert all(e["activity_id"].startswith(run_id) for e in events
+                   if e["activity_id"].startswith(run_id.split("-run-")[0]))
+        assert [e["event_type"] for e in events].count("WorkflowCompleted") == 1
+        assert any(answer in json.dumps(e.get("activity_output")) for e in events), (
+            f"{turn}'s model call was reported under another turn"
+        )
+    assert {p["workflow_id"] for p in fake_core.polls} == {ids_of["turn A"][0]}
+
+
+def test_workflow_id_carries_the_thread_id(fake_core, make_middleware):
+    agent = Agent(make_middleware())
+    agent.graph.invoke({"messages": [HumanMessage("hi")]},
+                       {"configurable": {"thread_id": "user-42"}})
+    assert all(e["workflow_id"].startswith("user-42-") for e in fake_core.events)
+
+
+@pytest.mark.parametrize("reply", [
+    (403, {"code": 403, "message": "forbidden"}),
+    {"verdict": "maybe"},
+], ids=["refusal", "malformed"])
+def test_stop_raised_by_workflow_started_itself_closes_the_turn(
+    fake_core, make_middleware, reply,
+):
+    """Core may hold the session even when WorkflowStarted's own reply stops
+    the turn, so the turn is still closed."""
+    agent = Agent(make_middleware())
+    _rule(fake_core, "WorkflowStarted", reply)
+
+    with pytest.raises(GovernanceBlockedError):
+        agent.run()
+
+    assert agent.ran_nothing()
+    close = fake_core.events[-1]
+    assert (close["event_type"], close["status"]) == ("WorkflowCompleted", "failed")
+    assert set(close["error"]) == {"type", "message"}

@@ -19,16 +19,23 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, NotRequired
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    PrivateStateAttr,
+)
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from openbox_langgraph.client import GovernanceClient
 from openbox_langgraph.config import GovernanceConfig, get_global_config, merge_config
 from openbox_langgraph.core_runtime import create_core_runtime
-from openbox_langgraph.types import GovernanceVerdictResponse
+
+from openbox_deepagent.middleware_hooks import SYNC_BRIDGE
 
 if TYPE_CHECKING:
     from openbox_core.context import ContextStore
@@ -62,6 +69,18 @@ class OpenBoxMiddlewareOptions:
     send_tool_end_event: bool = True
 
 
+class OpenBoxTurnState(AgentState):
+    """Agent state with the current turn's governance ids.
+
+    ``before_agent`` writes them; every later hook of the same invocation reads
+    them from its own state, so concurrent turns never share ids. Private: it
+    is kept out of the graph's input/output and never passed to or from a
+    DeepAgents subagent.
+    """
+
+    openbox_turn: NotRequired[Annotated[dict[str, Any], PrivateStateAttr]]
+
+
 # ═══════════════════════════════════════════════════════════════════
 # OpenBoxMiddleware
 # ═══════════════════════════════════════════════════════════════════
@@ -75,6 +94,8 @@ class OpenBoxMiddleware(AgentMiddleware):
     - awrap_tool_call: tool governance (ToolStarted/Completed, hook governance)
     - aafter_agent: session close (WorkflowCompleted, cleanup)
     """
+
+    state_schema = OpenBoxTurnState
 
     def __init__(self, options: OpenBoxMiddlewareOptions | None = None) -> None:
         opts = options or OpenBoxMiddlewareOptions()
@@ -131,16 +152,9 @@ class OpenBoxMiddleware(AgentMiddleware):
 
         self._known_subagents: frozenset[str] = frozenset(opts.known_subagents)
 
-        # Reusable thread pool for sync-to-async bridge (avoids per-call overhead)
+        # Reusable thread pool for sync-to-async bridge (avoids per-call overhead).
+        # Per-turn state lives in the agent state (OpenBoxTurnState), never here.
         self._sync_executor: concurrent.futures.ThreadPoolExecutor | None = None
-
-        # Per-invocation state (reset in before_agent/abefore_agent)
-        self._sync_mode: bool = False
-        self._workflow_id: str = ""
-        self._run_id: str = ""
-        self._thread_id: str = ""
-        self._pre_screen_response: GovernanceVerdictResponse | None = None
-        self._first_llm_call: bool = True
 
     # ─────────────────────────────────────────────────────────────
     # Tool classification (ported from langgraph_handler.py)
@@ -190,33 +204,32 @@ class OpenBoxMiddleware(AgentMiddleware):
     def _run_async(self, coro):
         """Run an async coroutine from sync context.
 
-        When LangGraph calls sync hooks from inside its event loop,
-        we must run in a thread pool. We copy the OTel context into
-        the thread so span propagation works correctly.
+        Its sends use the sync client (``SYNC_BRIDGE``). When LangGraph calls
+        sync hooks from inside its event loop, it runs in a thread pool with a
+        copy of the caller's context (the graph config and the OTel context
+        included).
         """
+
+        def _bridge():
+            token = SYNC_BRIDGE.set(True)
+            try:
+                return asyncio.run(coro)
+            finally:
+                SYNC_BRIDGE.reset(token)
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
         if loop and loop.is_running():
-            # Inside LangGraph's event loop — run in thread with OTel context
-            from opentelemetry import context as otel_context
-            ctx = otel_context.get_current()
-
-            def _run_with_ctx():
-                token = otel_context.attach(ctx)
-                try:
-                    return asyncio.run(coro)
-                finally:
-                    try:
-                        otel_context.detach(token)
-                    except Exception:
-                        pass
-
+            # ponytail: one worker, so a sync turn waiting on an approval here
+            # blocks the caller's loop and every other sync turn of this
+            # middleware until the decision; known, see README.
             if self._sync_executor is None:
                 self._sync_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            return self._sync_executor.submit(_run_with_ctx).result()
-        return asyncio.run(coro)
+            ctx = contextvars.copy_context()
+            return self._sync_executor.submit(ctx.run, _bridge).result()
+        return _bridge()
 
     # ─────────────────────────────────────────────────────────────
     # Sync middleware hooks — for invoke()/stream() callers
@@ -224,7 +237,6 @@ class OpenBoxMiddleware(AgentMiddleware):
 
     def before_agent(self, state, runtime) -> dict[str, Any] | None:
         """Sync session setup: delegates to async via _run_async."""
-        self._sync_mode = True
         from openbox_deepagent.middleware_hooks import handle_before_agent
         return self._run_async(handle_before_agent(self, state, runtime))
 
@@ -260,7 +272,6 @@ class OpenBoxMiddleware(AgentMiddleware):
 
     async def abefore_agent(self, state, runtime) -> dict[str, Any] | None:
         """Session setup: WorkflowStarted + SignalReceived + pre-screen guardrails."""
-        self._sync_mode = False
         from openbox_deepagent.middleware_hooks import handle_before_agent
         return await handle_before_agent(self, state, runtime)
 

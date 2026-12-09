@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from openbox_core.context import activity_scope
@@ -24,6 +25,7 @@ from openbox_langgraph.errors import (
     ApprovalTimeoutError,
     GovernanceBlockedError,
     GovernanceHaltError,
+    OpenBoxConfigError,
 )
 from openbox_langgraph.hitl import HITLPollParams, poll_until_decision
 from openbox_langgraph.types import (
@@ -41,6 +43,15 @@ _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from openbox_deepagent.middleware import OpenBoxMiddleware
+
+# Agent-state key holding the current turn's ids. Every hook reads them from the
+# state of its own invocation, so concurrent turns on one middleware never share
+# them. Shape: {"workflow_id", "run_id", "pre_screen": {"prompt", "redacted_input"} | None}
+TURN_STATE_KEY = "openbox_turn"
+
+# True while a sync hook (invoke/stream) runs through the middleware's sync
+# bridge: those sends use the sync client. Per call, never per middleware.
+SYNC_BRIDGE: ContextVar[bool] = ContextVar("openbox_deepagent_sync_bridge", default=False)
 
 
 def _extract_governance_blocked(exc: Exception) -> GovernanceBlockedError | None:
@@ -70,13 +81,14 @@ async def _evaluate(mw: OpenBoxMiddleware, event: Any) -> Any:
     """Send governance event using sync httpx.Client when in sync mode,
     async httpx.AsyncClient otherwise. Prevents context cancellation
     caused by asyncio.run() teardown in sync-to-async bridge."""
-    if mw._sync_mode:
+    if SYNC_BRIDGE.get():
         return mw._client.evaluate_event_sync(event)
     return await mw._client.evaluate_event(event)
 
 
 async def _poll_approval_or_halt(
     mw: OpenBoxMiddleware,
+    turn: dict[str, Any],
     activity_id: str,
     activity_type: str,
 ) -> None:
@@ -90,7 +102,7 @@ async def _poll_approval_or_halt(
         await poll_until_decision(
             mw._client,
             HITLPollParams(
-                workflow_id=mw._workflow_id, run_id=mw._run_id,
+                workflow_id=turn["workflow_id"], run_id=turn["run_id"],
                 activity_id=activity_id, activity_type=activity_type,
             ),
             mw._config.hitl,
@@ -113,19 +125,25 @@ async def _enforce_entry_verdict(
     requested.
     """
     if response is not None and enforce_verdict(response, context).requires_hitl:
-        await _poll_approval_or_halt(mw, event.activity_id or "", event.activity_type or "")
+        # The event's own ids: the approval Core opened belongs to this event.
+        turn = {"workflow_id": event.workflow_id, "run_id": event.run_id}
+        await _poll_approval_or_halt(
+            mw, turn, event.activity_id or "", event.activity_type or ""
+        )
 
 
-async def _close_stopped_turn(mw: OpenBoxMiddleware, error: Exception) -> None:
+async def _close_stopped_turn(
+    mw: OpenBoxMiddleware, turn: dict[str, Any], error: Exception,
+) -> None:
     """Best-effort WorkflowCompleted(failed) for a turn stopped before the agent ran.
 
     Core may already have closed the session (a HALT does) and reject this
     event; that must never replace the stop the caller is owed.
     """
     wf_end = LangChainGovernanceEvent(
-        **_base_event_fields(mw),
+        **_base_event_fields(mw, turn),
         event_type="WorkflowCompleted",
-        activity_id=f"{mw._run_id}-wf",
+        activity_id=f"{turn['run_id']}-wf",
         activity_type=mw._config.agent_name or "LangGraphRun",
         status="failed",
         # Core decodes ErrorInfo here; a bare string is rejected (HTTP 400).
@@ -137,7 +155,7 @@ async def _close_stopped_turn(mw: OpenBoxMiddleware, error: Exception) -> None:
             await _evaluate(mw, wf_end)
     except Exception:
         _logger.warning(
-            "[OpenBox] could not close stopped turn %s", mw._workflow_id, exc_info=True
+            "[OpenBox] could not close stopped turn %s", turn["workflow_id"], exc_info=True
         )
 
 
@@ -145,12 +163,12 @@ async def _close_stopped_turn(mw: OpenBoxMiddleware, error: Exception) -> None:
 # Helper: build base governance event fields
 # ═══════════════════════════════════════════════════════════════════
 
-def _base_event_fields(mw: OpenBoxMiddleware) -> dict[str, Any]:
-    """Return common fields for all governance events."""
+def _base_event_fields(mw: OpenBoxMiddleware, turn: dict[str, Any]) -> dict[str, Any]:
+    """Return common fields for all governance events of ``turn``."""
     return {
         "source": "workflow-telemetry",
-        "workflow_id": mw._workflow_id,
-        "run_id": mw._run_id,
+        "workflow_id": turn["workflow_id"],
+        "run_id": turn["run_id"],
         "workflow_type": mw._config.agent_name or "LangGraphRun",
         "task_queue": mw._config.task_queue,
         "timestamp": rfc3339_now(),
@@ -303,11 +321,80 @@ def _extract_response_metadata(response: Any) -> dict[str, Any]:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Helper: the turn this invocation belongs to
+# ═══════════════════════════════════════════════════════════════════
+
+def _state_messages(state: Any) -> list[Any]:
+    if isinstance(state, dict):
+        return state.get("messages", []) or []
+    return getattr(state, "messages", []) or []
+
+
+def _state_turn(state: Any) -> dict[str, Any] | None:
+    turn = (
+        state.get(TURN_STATE_KEY) if isinstance(state, dict)
+        else getattr(state, TURN_STATE_KEY, None)
+    )
+    if isinstance(turn, dict) and turn.get("workflow_id") and turn.get("run_id"):
+        return turn
+    return None
+
+
+def _require_turn(state: Any) -> dict[str, Any]:
+    """The turn ``before_agent`` started for this invocation. Without it an
+    action cannot be attributed to a governed turn, so it does not run."""
+    turn = _state_turn(state)
+    if turn is None:
+        raise OpenBoxConfigError(
+            "OpenBox turn ids are missing from the agent state: "
+            "OpenBoxMiddleware.before_agent did not run for this invocation"
+        )
+    return turn
+
+
+def _thread_id(runtime: Any) -> str:
+    """The invocation's ``configurable.thread_id`` ("deepagents" when unset).
+
+    A middleware ``Runtime`` carries no config, so the running graph's config
+    is read instead.
+    """
+    config = getattr(runtime, "config", None)
+    if not isinstance(config, dict):
+        try:
+            from langgraph.config import get_config
+
+            config = get_config()
+        except RuntimeError:  # outside a running graph
+            config = {}
+    configurable = config.get("configurable") or {}
+    return str(configurable.get("thread_id") or "deepagents")
+
+
+def _is_ai(msg: Any) -> bool:
+    if isinstance(msg, dict):
+        return msg.get("role") in ("assistant", "ai")
+    return getattr(msg, "type", None) == "ai"
+
+
+def _first_call_for_prompt(messages: Any) -> bool:
+    """True while the model has not answered the latest human message yet:
+    no AI message follows it."""
+    for msg in reversed(list(messages or [])):
+        if _is_ai(msg):
+            return False
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "type", None)
+        if role in ("human", "user", "generic"):
+            return True
+    return True
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Helper: bind the activity for hook governance inside the call
 # ═══════════════════════════════════════════════════════════════════
 
 async def _run_in_activity(
     mw: OpenBoxMiddleware,
+    turn: dict[str, Any],
     activity_id: str,
     activity_type: str,
     activity_input: Any,
@@ -332,8 +419,8 @@ async def _run_in_activity(
         return await handler(request)
     ctx = build_activity_context(
         config=mw._config,
-        workflow_id=mw._workflow_id,
-        run_id=mw._run_id,
+        workflow_id=turn["workflow_id"],
+        run_id=turn["run_id"],
         activity_id=activity_id,
         activity_type=activity_type,
         activity_input=activity_input,
@@ -342,12 +429,20 @@ async def _run_in_activity(
         with activity_scope(ctx, store=store):
             return await handler(request)
     finally:
-        store.clear_activity_aborted(mw._workflow_id, activity_id)
+        store.clear_activity_aborted(ctx.workflow_id, ctx.activity_id)
 
 
 # ═══════════════════════════════════════════════════════════════════
 # Hook: abefore_agent
 # ═══════════════════════════════════════════════════════════════════
+
+def _redacted_input(response: Any) -> Any:
+    """Core's redacted prompt from a guardrail result, or None."""
+    gr = getattr(response, "guardrails_result", None) if response is not None else None
+    if gr is not None and gr.input_type == "activity_input":
+        return gr.redacted_input
+    return None
+
 
 async def handle_before_agent(
     mw: OpenBoxMiddleware, state: Any, runtime: Any,
@@ -361,25 +456,23 @@ async def handle_before_agent(
     rejection, expiry or failed wait raises. When the turn stops after
     WorkflowStarted went out, a best-effort WorkflowCompleted(failed) closes
     it first. Fires once per invoke().
-    """
-    # 1. Extract thread_id and generate fresh session IDs
-    config = getattr(runtime, "config", None) or {}
-    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
-    mw._thread_id = configurable.get("thread_id", "deepagents")
-    _turn = uuid.uuid4().hex
-    mw._workflow_id = f"{mw._thread_id}-{_turn[:8]}"
-    mw._run_id = f"{mw._thread_id}-run-{_turn[8:16]}"
-    mw._first_llm_call = True
-    mw._pre_screen_response = None
 
-    base = _base_event_fields(mw)
-    messages = (
-        state.get("messages", []) if isinstance(state, dict)
-        else getattr(state, "messages", [])
-    )
+    Returns the turn's ids (and the pre-screen) as a state update: every later
+    hook of this invocation reads them from its own state.
+    """
+    thread_id = _thread_id(runtime)
+    hex_id = uuid.uuid4().hex
+    turn: dict[str, Any] = {
+        "workflow_id": f"{thread_id}-{hex_id[:8]}",
+        "run_id": f"{thread_id}-run-{hex_id[8:16]}",
+    }
+    run_id = turn["run_id"]
+
+    base = _base_event_fields(mw, turn)
+    messages = _state_messages(state)
     user_prompt = _extract_last_user_message(messages)
     workflow_started_sent = False
-    response = None
+    pre_screen: dict[str, Any] | None = None
     try:
         # 2. SignalReceived — the user prompt as the trigger. Without a text
         # prompt (image-only content, no human message) the state stands in,
@@ -389,13 +482,13 @@ async def handle_before_agent(
             _logger.warning(
                 "[OpenBox] entry governance skipped for %s: the turn has no input "
                 "to send as SignalReceived",
-                mw._workflow_id,
+                turn["workflow_id"],
             )
         else:
             sig_event = LangChainGovernanceEvent(
                 **base,
                 event_type="SignalReceived",
-                activity_id=f"{mw._run_id}-sig",
+                activity_id=f"{run_id}-sig",
                 activity_type="user_prompt",
                 signal_name="user_prompt",
                 signal_args=[signal_input],
@@ -409,12 +502,15 @@ async def handle_before_agent(
             wf_event = LangChainGovernanceEvent(
                 **base,
                 event_type="WorkflowStarted",
-                activity_id=f"{mw._run_id}-wf",
+                activity_id=f"{run_id}-wf",
                 activity_type=mw._config.agent_name or "LangGraphRun",
                 activity_input=[safe_serialize(state)],
             )
-            wf_response = await _evaluate(mw, wf_event)
+            # Core may have opened the session even when this send fails (a
+            # refusal, a malformed reply, a timeout), so any stop from here on
+            # closes the turn.
             workflow_started_sent = True
+            wf_response = await _evaluate(mw, wf_event)
             await _enforce_entry_verdict(mw, wf_response, wf_event, "graph_root_start")
 
         # 4. Pre-screen LLMStarted (guardrails on the user prompt)
@@ -422,20 +518,21 @@ async def handle_before_agent(
             gov = LangChainGovernanceEvent(
                 **base,
                 event_type="LLMStarted",
-                activity_id=f"{mw._run_id}-pre",
+                activity_id=f"{run_id}-pre",
                 activity_type="llm_call",
                 activity_input=[{"prompt": user_prompt}],
                 prompt=user_prompt,
             )
             response = await _evaluate(mw, gov)
             await _enforce_entry_verdict(mw, response, gov, "llm_start")
+            if response is not None:
+                pre_screen = {"prompt": user_prompt, "redacted_input": _redacted_input(response)}
     except Exception as exc:
         if workflow_started_sent and mw._config.send_chain_end_event:
-            await _close_stopped_turn(mw, exc)
+            await _close_stopped_turn(mw, turn, exc)
         raise
 
-    mw._pre_screen_response = response
-    return None
+    return {TURN_STATE_KEY: {**turn, "pre_screen": pre_screen}}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -449,11 +546,14 @@ async def handle_after_agent(
 
     Fires once per invoke() after agent completes.
     """
+    turn = _state_turn(state)
+    if turn is None:
+        _logger.error(
+            "[OpenBox] cannot close the turn: its ids are missing from the agent state"
+        )
+        return None
     if mw._config.send_chain_end_event:
-        messages = (
-        state.get("messages", []) if isinstance(state, dict)
-        else getattr(state, "messages", [])
-    )
+        messages = _state_messages(state)
         last_content = None
         if messages:
             last_msg = messages[-1]
@@ -462,14 +562,14 @@ async def handle_after_agent(
             )
 
         wf_event = LangChainGovernanceEvent(
-            **_base_event_fields(mw),
+            **_base_event_fields(mw, turn),
             event_type="WorkflowCompleted",
-            activity_id=f"{mw._run_id}-wf",
+            activity_id=f"{turn['run_id']}-wf",
             activity_type=mw._config.agent_name or "LangGraphRun",
             workflow_output=safe_serialize({"result": last_content}),
             status="completed",
         )
-        await _evaluate(mw,wf_event)
+        await _evaluate(mw, wf_event)
 
     return None
 
@@ -490,17 +590,17 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
     if not prompt_text.strip():
         return await handler(request)
 
-    base = _base_event_fields(mw)
+    turn = _require_turn(request.state)
+    base = _base_event_fields(mw, turn)
     activity_id = str(uuid.uuid4())
 
-    # 3. LLMStarted — reuse pre_screen for first call
-    if mw._first_llm_call and mw._pre_screen_response is not None:
-        response = mw._pre_screen_response
-        mw._pre_screen_response = None
-        mw._first_llm_call = False
-        activity_id = f"{mw._run_id}-pre"
+    # 3. LLMStarted — the first call for the prompt reuses the pre-screen
+    pre_screen = turn.get("pre_screen")
+    redacted_input = None
+    if pre_screen is not None and _first_call_for_prompt(request.messages):
+        activity_id = f"{turn['run_id']}-pre"
+        redacted_input = pre_screen.get("redacted_input")
     else:
-        mw._first_llm_call = False
         if mw._config.send_llm_start_event:
             model_name = (
                 str(request.model)
@@ -516,15 +616,11 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
                 llm_model=model_name,
                 prompt=prompt_text,
             )
-            response = await _evaluate(mw,gov)
-        else:
-            response = None
+            redacted_input = _redacted_input(await _evaluate(mw, gov))
 
     # 4. Apply PII redaction to request messages
-    if response and response.guardrails_result:
-        gr = response.guardrails_result
-        if gr.input_type == "activity_input" and gr.redacted_input is not None:
-            _apply_pii_redaction(request.messages, gr.redacted_input)
+    if redacted_input is not None:
+        _apply_pii_redaction(request.messages, redacted_input)
 
     # 5. Execute model call with the activity bound for hook governance
     #    Retry loop: hooks may return REQUIRE_APPROVAL multiple times (different
@@ -533,14 +629,14 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
     while True:
         try:
             model_response = await _run_in_activity(
-                mw, activity_id, "llm_call", [{"prompt": prompt_text}], handler, request,
+                mw, turn, activity_id, "llm_call", [{"prompt": prompt_text}], handler, request,
             )
             break  # success
         except GovernanceBlockedError as hook_err:
             if hook_err.verdict != "require_approval":
                 raise
             _logger.info("[OpenBox] Hook REQUIRE_APPROVAL during activity=llm_call, polling")
-            await _poll_approval_or_halt(mw, activity_id, "llm_call")
+            await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
             _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
         except Exception as exc:
             hook_err = _extract_governance_blocked(exc)
@@ -550,7 +646,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
                 "[OpenBox] Hook REQUIRE_APPROVAL (wrapped) "
                 "during activity=llm_call, polling",
             )
-            await _poll_approval_or_halt(mw, activity_id, "llm_call")
+            await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
             _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
     duration_ms = (time.monotonic() - start) * 1000
 
@@ -563,7 +659,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
     if mw._config.send_llm_end_event:
         meta = _extract_response_metadata(model_response)
         completed = LangChainGovernanceEvent(
-            **_base_event_fields(mw),
+            **_base_event_fields(mw, turn),
             event_type="LLMCompleted",
             activity_id=f"{activity_id}-c",
             activity_type="llm_call",
@@ -607,6 +703,8 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
     if tool_name in (mw._config.skip_tool_types or set()):
         return await handler(request)
 
+    turn = _require_turn(request.state)
+
     # 2. Detect subagent
     subagent_name = resolve_subagent_from_tool_call(tool_name, tool_args)
 
@@ -617,7 +715,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         [safe_serialize(tool_args)], tool_type, subagent_name
     )
 
-    base = _base_event_fields(mw)
+    base = _base_event_fields(mw, turn)
 
     # === BEFORE TOOL CALL ===
 
@@ -640,7 +738,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if response is not None:
             result = enforce_verdict(response, "tool_start")
             if result.requires_hitl:
-                await _poll_approval_or_halt(mw, activity_id, tool_name)
+                await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
 
     # === TOOL CALL (activity bound for hook governance) ===
     # Retry loop: if a hook returns REQUIRE_APPROVAL, poll for approval and retry.
@@ -651,7 +749,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
     while True:
         try:
             tool_result = await _run_in_activity(
-                mw, activity_id, tool_name, enriched_input, handler, request,
+                mw, turn, activity_id, tool_name, enriched_input, handler, request,
             )
             break  # success — exit retry loop
         except GovernanceBlockedError as hook_err:
@@ -663,7 +761,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                 duration_ms = (time.monotonic() - start) * 1000
                 if mw._config.send_tool_end_event:
                     failed_event = LangChainGovernanceEvent(
-                        **_base_event_fields(mw),
+                        **_base_event_fields(mw, turn),
                         event_type="ToolCompleted",
                         activity_id=f"{activity_id}-c",
                         activity_type=tool_name,
@@ -678,7 +776,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                 raise
 
             _logger.info("[OpenBox] Hook REQUIRE_APPROVAL during activity=%s, polling", tool_name)
-            await _poll_approval_or_halt(mw, activity_id, tool_name)
+            await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
             _logger.info("[OpenBox] Approval granted, retrying activity=%s", tool_name)
 
         except Exception as exc:
@@ -688,7 +786,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                     "[OpenBox] Hook REQUIRE_APPROVAL (wrapped) "
                     "during activity=%s, polling", tool_name,
                 )
-                await _poll_approval_or_halt(mw, activity_id, tool_name)
+                await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
                 _logger.info("[OpenBox] Approval granted, retrying activity=%s", tool_name)
             else:
                 _logger.warning(
@@ -699,7 +797,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                 duration_ms = (time.monotonic() - start) * 1000
                 if mw._config.send_tool_end_event:
                     failed_event = LangChainGovernanceEvent(
-                        **_base_event_fields(mw),
+                        **_base_event_fields(mw, turn),
                         event_type="ToolCompleted",
                         activity_id=f"{activity_id}-c",
                         activity_type=tool_name,
@@ -737,7 +835,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         except Exception:
             serialized_output = {"result": str(tool_result)}
         completed = LangChainGovernanceEvent(
-            **_base_event_fields(mw),
+            **_base_event_fields(mw, turn),
             event_type="ToolCompleted",
             activity_id=f"{activity_id}-c",
             activity_type=tool_name,
@@ -760,6 +858,6 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if resp is not None:
             result = enforce_verdict(resp, "tool_end")
             if result.requires_hitl:
-                await _poll_approval_or_halt(mw, f"{activity_id}-c", tool_name)
+                await _poll_approval_or_halt(mw, turn, f"{activity_id}-c", tool_name)
 
     return tool_result
