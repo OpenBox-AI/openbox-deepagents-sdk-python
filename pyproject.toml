@@ -10,8 +10,8 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-    "openbox-langgraph-sdk-python>=1.2.0",
-    "openbox-sdk-python>=1.4.0",
+    "openbox-langgraph-sdk-python>=1.3.0",
+    "openbox-sdk-python>=1.4.1",
     "langchain>=0.3.0",
     "langchain-core>=1.3.3",
     "langgraph>=0.2.0",

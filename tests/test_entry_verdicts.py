@@ -1,0 +1,287 @@
+"""Entry verdicts: SignalReceived, WorkflowStarted and the pre-screen LLMStarted
+are enforced before the agent runs.
+
+A real agent (``create_agent`` + the middleware) runs against a local Core
+over the real governance transport. The model and the tool count their calls,
+so "nothing ran" is observed, not inferred.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from openbox_langgraph.errors import GovernanceBlockedError, GovernanceHaltError
+
+from tests.fake_core import ScriptedModel
+
+PENDING = {"verdict": "require_approval"}
+EXPIRED = {"verdict": "require_approval", "approval_expiration_time": "2020-01-01T00:00:00Z"}
+IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+
+class Agent:
+    """An agent whose model asks for one ``send_note`` call, then answers."""
+
+    def __init__(self, middleware):
+        self.model_calls = 0
+        self.notes: list[str] = []
+
+        def replies():
+            for reply in (
+                AIMessage(content="", tool_calls=[
+                    {"name": "send_note", "args": {"text": "hi"}, "id": "call-1"},
+                ]),
+                AIMessage(content="done"),
+            ):
+                self.model_calls += 1
+                yield reply
+
+        @tool
+        def send_note(text: str) -> str:
+            """Send a note."""
+            self.notes.append(text)
+            return "sent"
+
+        self.graph = create_agent(
+            ScriptedModel(messages=replies()), tools=[send_note], middleware=[middleware],
+        )
+
+    def ran_nothing(self) -> bool:
+        return self.model_calls == 0 and self.notes == []
+
+    def run(self, mode="async", messages=None):
+        turn = {"messages": messages or [HumanMessage("please send a note")]}
+        config = {"configurable": {"thread_id": "entry"}}
+        if mode == "async":
+            return asyncio.run(self.graph.ainvoke(turn, config))
+        return self.graph.invoke(turn, config)
+
+
+def _is(event, name):
+    """``LLMStarted`` means the pre-screen; it reaches Core as ActivityStarted."""
+    if name == "LLMStarted":
+        return event["event_type"] == "ActivityStarted" and event["activity_id"].endswith("-pre")
+    return event["event_type"] == name
+
+
+def _rule(fake_core, event_type, reply):
+    """Answer ``reply`` to ``event_type`` and ALLOW to everything else."""
+    fake_core.evaluate = lambda e: reply if _is(e, event_type) else {"verdict": "allow"}
+
+
+def _decide_after(fake_core, agent, decision, pending_polls=3):
+    """Stay pending for a few polls, recording whether anything ran, then decide."""
+    ran_while_pending = []
+
+    def approval(_poll):
+        if len(fake_core.polls) <= pending_polls:
+            ran_while_pending.append(not agent.ran_nothing())
+            return PENDING
+        return decision
+
+    fake_core.approval = approval
+    return ran_while_pending
+
+
+# ── REQUIRE_APPROVAL at entry ─────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+@pytest.mark.parametrize("event_type", ["SignalReceived", "WorkflowStarted"])
+def test_pending_runs_nothing_and_approve_runs_once(fake_core, make_middleware, mode, event_type):
+    agent = Agent(make_middleware())
+    _rule(fake_core, event_type, PENDING)
+    ran_while_pending = _decide_after(fake_core, agent, {"verdict": "allow"})
+
+    agent.run(mode)
+
+    assert ran_while_pending == [False, False, False]
+    assert (agent.model_calls, agent.notes) == (2, ["hi"])
+    assert fake_core.lifecycle().count("SignalReceived") == 1
+    gated = next(e for e in fake_core.events if _is(e, event_type))
+    assert {p["activity_id"] for p in fake_core.polls} == {gated["activity_id"]}
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+@pytest.mark.parametrize("decision", [
+    {"verdict": "halt", "reason": "rejected by reviewer"},
+    {"verdict": "block", "reason": "rejected by reviewer"},
+    EXPIRED,
+], ids=["reject-halt", "reject-block", "expired"])
+def test_reject_or_expiry_stops_the_turn(fake_core, make_middleware, mode, decision):
+    agent = Agent(make_middleware())
+    _rule(fake_core, "SignalReceived", PENDING)
+    _decide_after(fake_core, agent, decision, pending_polls=1)
+
+    with pytest.raises(GovernanceHaltError):
+        agent.run(mode)
+
+    assert agent.ran_nothing()
+    assert "WorkflowStarted" not in fake_core.lifecycle()
+
+
+def test_rejected_workflow_started_closes_the_turn_with_error_info(fake_core, make_middleware):
+    agent = Agent(make_middleware())
+    _rule(fake_core, "WorkflowStarted", PENDING)
+    _decide_after(fake_core, agent, {"verdict": "halt", "reason": "no"}, pending_polls=1)
+
+    with pytest.raises(GovernanceHaltError):
+        agent.run()
+
+    assert agent.ran_nothing()
+    close = fake_core.events[-1]
+    assert (close["event_type"], close["status"]) == ("WorkflowCompleted", "failed")
+    assert close["error"] == {"type": "GovernanceHaltError", "message": "no"}
+
+
+# ── BLOCK / HALT at entry ─────────────────────────────────────────
+
+@pytest.mark.parametrize("event_type", ["SignalReceived", "WorkflowStarted", "LLMStarted"])
+@pytest.mark.parametrize("verdict, error", [
+    ("block", GovernanceBlockedError), ("halt", GovernanceHaltError),
+])
+def test_entry_stop_verdict_stops_the_agent(fake_core, make_middleware, event_type, verdict, error):
+    agent = Agent(make_middleware())
+    _rule(fake_core, event_type, {"verdict": verdict, "reason": "not allowed"})
+
+    with pytest.raises(error, match="not allowed"):
+        agent.run()
+
+    assert agent.ran_nothing()
+    assert fake_core.polls == []
+
+
+# ── send_chain_end_event=False ────────────────────────────────────
+
+@pytest.mark.parametrize("event_type", ["SignalReceived", "LLMStarted"])
+def test_stop_raises_without_the_closing_event(fake_core, make_middleware, event_type):
+    agent = Agent(make_middleware(send_chain_end_event=False))
+    _rule(fake_core, event_type, {"verdict": "block", "reason": "blocked prompt"})
+
+    with pytest.raises(GovernanceBlockedError, match="blocked prompt"):
+        agent.run()
+
+    assert agent.ran_nothing()
+    assert "WorkflowCompleted" not in fake_core.lifecycle()
+
+
+# ── Every prompt shape is governed ────────────────────────────────
+
+@pytest.mark.parametrize("message", [
+    HumanMessage(content=[{"type": "text", "text": "send a note"}, IMAGE]),
+    {"role": "user", "content": [{"type": "text", "text": "send a note"}, IMAGE]},
+], ids=["message-object", "message-dict"])
+def test_multimodal_prompt_is_governed_by_its_text(fake_core, make_middleware, message):
+    agent = Agent(make_middleware())
+    _rule(fake_core, "SignalReceived", PENDING)
+    _decide_after(fake_core, agent, {"verdict": "halt", "reason": "no"}, pending_polls=1)
+
+    with pytest.raises(GovernanceHaltError):
+        agent.run(messages=[message])
+
+    assert agent.ran_nothing()
+    signal = fake_core.events[0]
+    assert (signal["event_type"], signal["signal_args"]) == ("SignalReceived", ["send a note"])
+
+
+def test_multimodal_prompt_text_is_pre_screened(fake_core, make_middleware):
+    agent = Agent(make_middleware())
+    _rule(fake_core, "LLMStarted", {"verdict": "block", "reason": "guardrail"})
+
+    with pytest.raises(GovernanceBlockedError):
+        agent.run(messages=[HumanMessage(content=[{"type": "text", "text": "send a note"}, IMAGE])])
+
+    pre = next(e for e in fake_core.events if _is(e, "LLMStarted"))
+    assert pre["activity_input"] == [{"prompt": "send a note"}]
+    assert agent.ran_nothing()
+
+
+def test_image_only_prompt_still_sends_signal_received(fake_core, make_middleware):
+    agent = Agent(make_middleware())
+    _rule(fake_core, "SignalReceived", {"verdict": "block", "reason": "no images"})
+
+    with pytest.raises(GovernanceBlockedError):
+        agent.run(messages=[HumanMessage(content=[IMAGE])])
+
+    assert fake_core.events[0]["event_type"] == "SignalReceived"
+    assert agent.ran_nothing()
+
+
+# ── A failed close never hides the stop ───────────────────────────
+
+@pytest.mark.parametrize("on_api_error, close_reply", [
+    ("fail_open", (400, {"code": 400, "message": "error must be an object"})),
+    ("fail_closed", (503, {"code": 503, "message": "database unavailable"})),
+])
+def test_failed_close_does_not_hide_the_stop(
+    fake_core, make_middleware, caplog, on_api_error, close_reply,
+):
+    agent = Agent(make_middleware(on_api_error=on_api_error))
+
+    def evaluate(e):
+        if _is(e, "LLMStarted"):
+            return {"verdict": "block", "reason": "unsafe prompt"}
+        if e["event_type"] == "WorkflowCompleted":
+            return close_reply
+        return {"verdict": "allow"}
+
+    fake_core.evaluate = evaluate
+    with caplog.at_level(logging.WARNING), pytest.raises(GovernanceBlockedError, match="unsafe"):
+        agent.run()
+
+    assert agent.ran_nothing()
+    assert fake_core.lifecycle()[-1] == "WorkflowCompleted"
+    # No action depended on the close: no fail-open alarm at ERROR.
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# ── Core's refusal / contract rules reach the entry path ──────────
+# These rules live in openbox-langgraph-sdk-python's GovernanceClient, which
+# sends every lifecycle event for this middleware.
+
+@pytest.mark.parametrize("reply", [
+    (402, {"code": 402, "message": "evaluation limit reached", "refusal": True,
+           "refusal_reason": "EVALUATION_CAP_REACHED"}),
+    (403, {"code": 403, "message": "forbidden"}),
+    (409, {"code": 409, "message": "nope", "refusal": True, "refusal_reason": "X"}),
+    {"reason": "no verdict"},
+    {"verdict": "maybe"},
+], ids=["402-refusal", "403", "refusal-flag", "missing-verdict", "unknown-verdict"])
+def test_refusal_or_malformed_reply_blocks_even_when_fail_open(fake_core, make_middleware, reply):
+    agent = Agent(make_middleware(on_api_error="fail_open"))
+    _rule(fake_core, "SignalReceived", reply)
+
+    with pytest.raises(GovernanceBlockedError):
+        agent.run()
+
+    assert agent.ran_nothing()
+
+
+def test_refused_tool_start_never_runs_the_tool(fake_core, make_middleware):
+    agent = Agent(make_middleware(on_api_error="fail_open"))
+    fake_core.evaluate = lambda e: (
+        (402, {"code": 402, "message": "cap", "refusal": True, "refusal_reason": "CAP"})
+        if e["event_type"] == "ActivityStarted" and e.get("activity_type") == "send_note"
+        else {"verdict": "allow"}
+    )
+
+    with pytest.raises(GovernanceBlockedError):
+        agent.run()
+
+    assert agent.notes == []
+
+
+def test_outage_fails_open_with_an_error_log(fake_core, make_middleware, caplog):
+    agent = Agent(make_middleware(on_api_error="fail_open"))
+    _rule(fake_core, "SignalReceived", (503, {"code": 503, "message": "database unavailable"}))
+
+    with caplog.at_level(logging.ERROR):
+        agent.run()
+
+    assert agent.notes == ["hi"]
+    assert any("database unavailable" in r.getMessage() for r in caplog.records
+               if r.levelno == logging.ERROR)

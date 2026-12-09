@@ -1,7 +1,8 @@
 """Hook implementations for OpenBoxMiddleware.
 
 Each function implements one middleware hook, mapping to governance events:
-- handle_before_agent  → SignalReceived + WorkflowStarted + pre-screen LLMStarted
+- handle_before_agent  → SignalReceived + WorkflowStarted + pre-screen LLMStarted,
+                         each verdict enforced before the agent runs
 - handle_after_agent   → WorkflowCompleted + cleanup
 - handle_wrap_model_call → LLMStarted (PII redaction) → Model → LLMCompleted
 - handle_wrap_tool_call  → ToolStarted → Tool (OTel spans) → ToolCompleted
@@ -16,9 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 from openbox_core.context import activity_scope
 from openbox_langgraph.activity_context_binding import build_activity_context
+from openbox_langgraph.client import telemetry_only
 from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
+    ApprovalTimeoutError,
     GovernanceBlockedError,
     GovernanceHaltError,
 )
@@ -28,7 +31,7 @@ from openbox_langgraph.types import (
     rfc3339_now,
     safe_serialize,
 )
-from openbox_langgraph.verdict_handler import enforce_verdict
+from openbox_langgraph.verdict_handler import VerdictContext, enforce_verdict
 
 from openbox_deepagent.subagent_resolver import (
     resolve_subagent_from_tool_call,
@@ -79,7 +82,8 @@ async def _poll_approval_or_halt(
 ) -> None:
     """Poll for HITL approval.
 
-    On rejection/expiry raises GovernanceHaltError. On approval, returns
+    On rejection, expiry or timeout raises GovernanceHaltError (cause chained).
+    A failed wait (e.g. a refusal) propagates as is. On approval, returns
     normally so the caller can continue (or retry the activity).
     """
     try:
@@ -91,8 +95,50 @@ async def _poll_approval_or_halt(
             ),
             mw._config.hitl,
         )
-    except (ApprovalRejectedError, ApprovalExpiredError) as e:
+    except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
         raise GovernanceHaltError(str(e)) from e
+
+
+async def _enforce_entry_verdict(
+    mw: OpenBoxMiddleware,
+    response: Any,
+    event: LangChainGovernanceEvent,
+    context: VerdictContext,
+) -> None:
+    """Raise on a stop verdict; wait in place on REQUIRE_APPROVAL.
+
+    BLOCK/HALT/failed guardrails raise. REQUIRE_APPROVAL waits here, before
+    the next entry event and before any model or tool call; an approval
+    resumes this same turn, so nothing is re-sent and no second approval is
+    requested.
+    """
+    if response is not None and enforce_verdict(response, context).requires_hitl:
+        await _poll_approval_or_halt(mw, event.activity_id or "", event.activity_type or "")
+
+
+async def _close_stopped_turn(mw: OpenBoxMiddleware, error: Exception) -> None:
+    """Best-effort WorkflowCompleted(failed) for a turn stopped before the agent ran.
+
+    Core may already have closed the session (a HALT does) and reject this
+    event; that must never replace the stop the caller is owed.
+    """
+    wf_end = LangChainGovernanceEvent(
+        **_base_event_fields(mw),
+        event_type="WorkflowCompleted",
+        activity_id=f"{mw._run_id}-wf",
+        activity_type=mw._config.agent_name or "LangGraphRun",
+        status="failed",
+        # Core decodes ErrorInfo here; a bare string is rejected (HTTP 400).
+        error={"type": type(error).__name__, "message": str(error)},
+    )
+    try:
+        # The turn already stopped: a failed close lets no action run.
+        with telemetry_only():
+            await _evaluate(mw, wf_end)
+    except Exception:
+        _logger.warning(
+            "[OpenBox] could not close stopped turn %s", mw._workflow_id, exc_info=True
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -116,16 +162,31 @@ def _base_event_fields(mw: OpenBoxMiddleware) -> dict[str, Any]:
 # Helper: extract last user message from state
 # ═══════════════════════════════════════════════════════════════════
 
+def _content_text(content: Any) -> str:
+    """Text of message content, read as ``BaseMessage.text`` reads it: a string,
+    or the joined text blocks of multimodal (list) content."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block if isinstance(block, str) else block["text"]
+        for block in content
+        if isinstance(block, str)
+        or (isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str))
+    )
+
+
 def _extract_last_user_message(messages: list[Any]) -> str | None:
-    """Extract the last human/user message text from agent state messages."""
+    """Text of the last human/user message ("" when it has no text, e.g. an
+    image-only prompt); None when there is no human message."""
     for msg in reversed(messages):
         if isinstance(msg, dict):
             if msg.get("role") in ("user", "human"):
-                content = msg.get("content")
-                return content if isinstance(content, str) else None
+                return _content_text(msg.get("content"))
         elif hasattr(msg, "type") and msg.type in ("human", "generic"):
-            content = msg.content
-            return content if isinstance(content, str) else None
+            return _content_text(msg.content)
     return None
 
 
@@ -160,12 +221,9 @@ def _append_human_content(msg: Any, parts: list[str]) -> None:
         content = msg.get("content", "")
     if role not in ("human", "user", "generic"):
         return
-    if isinstance(content, str):
-        parts.append(content)
-    elif isinstance(content, list):
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "text":
-                parts.append(part.get("text", ""))
+    text = _content_text(content)
+    if text:
+        parts.append(text)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -294,9 +352,15 @@ async def _run_in_activity(
 async def handle_before_agent(
     mw: OpenBoxMiddleware, state: Any, runtime: Any,
 ) -> dict[str, Any] | None:
-    """Session setup: SignalReceived + WorkflowStarted + pre-screen guardrails.
+    """Send and enforce the turn's entry events before the agent runs.
 
-    Fires once per invoke() before any model calls.
+    Order: SignalReceived (the user prompt), WorkflowStarted, then the
+    LLMStarted pre-screen. Each verdict is enforced as soon as it arrives,
+    before the next event is sent and before any model or tool call runs:
+    BLOCK/HALT/failed guardrails raise, REQUIRE_APPROVAL waits here. A
+    rejection, expiry or failed wait raises. When the turn stops after
+    WorkflowStarted went out, a best-effort WorkflowCompleted(failed) closes
+    it first. Fires once per invoke().
     """
     # 1. Extract thread_id and generate fresh session IDs
     config = getattr(runtime, "config", None) or {}
@@ -313,82 +377,64 @@ async def handle_before_agent(
         state.get("messages", []) if isinstance(state, dict)
         else getattr(state, "messages", [])
     )
-
-    # 2. SignalReceived — user prompt as trigger
     user_prompt = _extract_last_user_message(messages)
-    if user_prompt:
-        sig_event = LangChainGovernanceEvent(
-            **base,
-            event_type="SignalReceived",
-            activity_id=f"{mw._run_id}-sig",
-            activity_type="user_prompt",
-            signal_name="user_prompt",
-            signal_args=[user_prompt],
-        )
-        await _evaluate(mw,sig_event)
+    workflow_started_sent = False
+    response = None
+    try:
+        # 2. SignalReceived — the user prompt as the trigger. Without a text
+        # prompt (image-only content, no human message) the state stands in,
+        # so a SignalReceived rule still applies.
+        signal_input = user_prompt or safe_serialize(state)
+        if signal_input in (None, "", {}, []):
+            _logger.warning(
+                "[OpenBox] entry governance skipped for %s: the turn has no input "
+                "to send as SignalReceived",
+                mw._workflow_id,
+            )
+        else:
+            sig_event = LangChainGovernanceEvent(
+                **base,
+                event_type="SignalReceived",
+                activity_id=f"{mw._run_id}-sig",
+                activity_type="user_prompt",
+                signal_name="user_prompt",
+                signal_args=[signal_input],
+            )
+            await _enforce_entry_verdict(
+                mw, await _evaluate(mw, sig_event), sig_event, "graph_root_start"
+            )
 
-    # 3. WorkflowStarted
-    if mw._config.send_chain_start_event:
-        wf_event = LangChainGovernanceEvent(
-            **base,
-            event_type="WorkflowStarted",
-            activity_id=f"{mw._run_id}-wf",
-            activity_type=mw._config.agent_name or "LangGraphRun",
-            activity_input=[safe_serialize(state)],
-        )
-        await _evaluate(mw,wf_event)
+        # 3. WorkflowStarted
+        if mw._config.send_chain_start_event:
+            wf_event = LangChainGovernanceEvent(
+                **base,
+                event_type="WorkflowStarted",
+                activity_id=f"{mw._run_id}-wf",
+                activity_type=mw._config.agent_name or "LangGraphRun",
+                activity_input=[safe_serialize(state)],
+            )
+            wf_response = await _evaluate(mw, wf_event)
+            workflow_started_sent = True
+            await _enforce_entry_verdict(mw, wf_response, wf_event, "graph_root_start")
 
-    # 4. Pre-screen LLMStarted (guardrails on user prompt)
-    if mw._config.send_llm_start_event and user_prompt and user_prompt.strip():
-        gov = LangChainGovernanceEvent(
-            **base,
-            event_type="LLMStarted",
-            activity_id=f"{mw._run_id}-pre",
-            activity_type="llm_call",
-            activity_input=[{"prompt": user_prompt}],
-            prompt=user_prompt,
-        )
-        response = await _evaluate(mw,gov)
+        # 4. Pre-screen LLMStarted (guardrails on the user prompt)
+        if mw._config.send_llm_start_event and user_prompt and user_prompt.strip():
+            gov = LangChainGovernanceEvent(
+                **base,
+                event_type="LLMStarted",
+                activity_id=f"{mw._run_id}-pre",
+                activity_type="llm_call",
+                activity_input=[{"prompt": user_prompt}],
+                prompt=user_prompt,
+            )
+            response = await _evaluate(mw, gov)
+            await _enforce_entry_verdict(mw, response, gov, "llm_start")
+    except Exception as exc:
+        if workflow_started_sent and mw._config.send_chain_end_event:
+            await _close_stopped_turn(mw, exc)
+        raise
 
-        if response is not None:
-            # Enforce — BLOCK/HALT raises immediately
-            enforcement_error: Exception | None = None
-            try:
-                result = enforce_verdict(response, "llm_start")
-            except Exception as exc:
-                enforcement_error = exc
-
-            # Close workflow on enforcement error
-            if enforcement_error is not None and mw._config.send_chain_end_event:
-                wf_end = LangChainGovernanceEvent(
-                    **_base_event_fields(mw),
-                    event_type="WorkflowCompleted",
-                    activity_id=f"{mw._run_id}-wf",
-                    activity_type=mw._config.agent_name or "LangGraphRun",
-                    status="failed",
-                    error=str(enforcement_error),
-                )
-                await _evaluate(mw,wf_end)
-                raise enforcement_error
-
-            # HITL polling if needed
-            if result and result.requires_hitl:
-                try:
-                    await poll_until_decision(
-                        mw._client,
-                        HITLPollParams(
-                            workflow_id=mw._workflow_id,
-                            run_id=mw._run_id,
-                            activity_id=f"{mw._run_id}-pre",
-                            activity_type="llm_call",
-                        ),
-                        mw._config.hitl,
-                    )
-                except (ApprovalRejectedError, ApprovalExpiredError) as e:
-                    raise GovernanceHaltError(str(e)) from e
-
-        mw._pre_screen_response = response
-
+    mw._pre_screen_response = response
     return None
 
 
