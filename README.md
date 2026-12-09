@@ -52,19 +52,20 @@ invoke() → abefore_agent  (SignalReceived → WorkflowStarted → pre-screen g
 |---|---|
 | `middleware_factory.py` | `create_openbox_middleware()` factory — validates API key, sets global config, returns `OpenBoxMiddleware` |
 | `middleware.py` | `OpenBoxMiddleware` class — sync/async hooks, hook runtime setup, sync-to-async bridge |
-| `middleware_hooks.py` | Stateless hook implementations — governance event construction, PII redaction, HITL retry loops |
+| `middleware_hooks.py` | Stateless hook implementations — governance event construction, PII redaction, approval waits |
 | `subagent_resolver.py` | Subagent detection — extracts `subagent_type` from `task` tool args, HITL conflict detection |
 
 ### Key design decisions
 
-- **Pre-screen optimization**: The first `LLMStarted` fires in `abefore_agent` and caches the response. `awrap_model_call` reuses it for the first LLM call to avoid a duplicate governance round-trip.
+- **Per-turn state**: `abefore_agent` writes the turn's `workflow_id`, `run_id` and pre-screen into a private agent-state key (`openbox_turn`). Every later hook reads them from the state of its own invocation, so concurrent turns on one compiled agent never share them. The key never goes to or comes back from a DeepAgents subagent.
+- **Pre-screen optimization**: The first `LLMStarted` fires in `abefore_agent` on the text of every human message. `awrap_model_call` reuses its verdict for the first LLM call only when that call sends exactly the pre-screened text; any other call sends, and enforces, its own `LLMStarted`.
 - **Tool classification**: `_resolve_tool_type()` checks `tool_type_map` first, falls back to `"a2a"` for subagent tools, and appends an `__openbox` sentinel to `activity_input` for Rego policy targeting.
-- **Hook governance**: HTTP, database and file calls are governed by the base SDK's (`openbox-sdk-python`) instrumentation, set up the same way as in the LangGraph handler. Each tool and model call runs with its activity bound, so a hook inside it (including inside a subagent's `task` call) is evaluated as part of that activity, with the same `activity_input` as its `ToolStarted`.
+- **Hook governance**: HTTP, database and file calls are governed by the base SDK's (`openbox-sdk-python`) instrumentation, set up the same way as in the LangGraph handler, once per process (see [Known limitations](#one-hook-runtime-per-process)). Each tool and model call runs with its activity bound, so a hook inside it (including inside a subagent's `task` call) is evaluated as part of that activity, with the same `activity_input` as its `ToolStarted`. A hook's `REQUIRE_APPROVAL` waits inside the call, which then continues: the tool is never re-run.
 - **Sync mode**: When `invoke()` (not `ainvoke()`) is used, governance calls switch to sync `httpx.Client` via `evaluate_event_sync()` to avoid context cancellation from `asyncio.run()` teardown.
 
 ### Dependency on openbox-langgraph-sdk-python
 
-Heavy dependency — imports `GovernanceClient`, `GovernanceConfig`, `create_core_runtime`, `build_activity_context`, `telemetry_only`, `enforce_verdict`, `poll_until_decision`, all error types, and `LangChainGovernanceEvent`, plus `activity_scope` from `openbox-sdk-python`. Changes to that package's internals directly affect this one. Every governance request goes through it, so Core's refusal, retry and verdict rules are the ones it implements (see [Error handling](#error-handling)).
+Heavy dependency — imports `GovernanceClient`, `GovernanceConfig`, `create_core_runtime`, `build_activity_context`, `telemetry_only`, `enforce_verdict`, `poll_until_decision`, all error types, and `LangChainGovernanceEvent`, plus `activity_scope` from `openbox-sdk-python`. Changes to that package's internals directly affect this one. Lifecycle events (`SignalReceived`, `WorkflowStarted`, tool and LLM starts and completions, approval polls) go through its `GovernanceClient`; hook evaluations go through `openbox-sdk-python`'s `EvaluationClient`. Both apply Core's refusal, retry and verdict rules (see [Error handling](#error-handling)).
 
 ---
 
@@ -198,7 +199,7 @@ asyncio.run(main())
 | `send_tool_start_event` | `bool` | `True` | Send `ToolStarted` event |
 | `send_tool_end_event` | `bool` | `True` | Send `ToolCompleted` event |
 | `tool_type_map` | `dict[str, str]` | `{}` | Map tool names to semantic types for classification |
-| `skip_tool_types` | `set[str]` | `set()` | Tool names to skip governance for entirely |
+| `skip_tool_types` | `set[str]` | `set()` | Tool names to skip governance for entirely, including the HTTP, database and file calls they make |
 | `sqlalchemy_engine` | `Engine` | `None` | Accepted for compatibility; no longer needed (see [Database governance](#database-governance)) |
 
 ---
@@ -342,9 +343,9 @@ When a policy returns `REQUIRE_APPROVAL`, the agent pauses and polls OpenBox unt
 **On rejection:** `ApprovalRejectedError` is raised → re-raised as `GovernanceHaltError`.
 **On expiry:** `ApprovalExpiredError` is raised → re-raised as `GovernanceHaltError`.
 
-**At the start of a turn:** the `SignalReceived` (the user prompt), `WorkflowStarted` and pre-screen `LLMStarted` verdicts are enforced before the agent runs. `BLOCK` and `HALT` stop the turn. A `REQUIRE_APPROVAL` waits there, before any model or tool call; an approval resumes the same turn once, and a rejection or expiry raises `GovernanceHaltError`. The prompt's text is read from multimodal content too; a prompt with no text (an image only) sends the agent state as the `SignalReceived` input instead. When a turn stops after `WorkflowStarted`, the SDK sends a closing `WorkflowCompleted(failed)`; if Core cannot take it, a warning is logged and the stop is still raised.
+**At the start of a turn:** the `SignalReceived` (the user prompt), `WorkflowStarted` and pre-screen `LLMStarted` verdicts are enforced before the agent runs. `BLOCK` and `HALT` stop the turn. A `REQUIRE_APPROVAL` waits there, before any model or tool call; an approval resumes the same turn once, and a rejection or expiry raises `GovernanceHaltError`. The pre-screen reads every human message of the turn's state, not only the last one. The prompt's text is read from multimodal content and from a `ChatMessage` with a `user` role too; a prompt with no text (an image only) sends the agent state as the `SignalReceived` input instead. When a turn stops at or after `WorkflowStarted` (including a refusal of `WorkflowStarted` itself), the SDK sends a closing `WorkflowCompleted(failed)`; if Core cannot take it, a warning is logged and the stop is still raised.
 
-The HITL retry loop supports multiple approval rounds — if a tool triggers multiple governance hooks (e.g. httpx + file I/O), each gets its own approval cycle.
+**During the turn:** each model call's `LLMStarted` is enforced before the model is called, including a call with no human text (it is sent with an empty prompt). A hook's `REQUIRE_APPROVAL` (an HTTP, database or file call inside a tool, a model call or a subagent's `task` call) waits inside that call and continues it after the approval, so work the tool did before the gated call is not repeated. Each hook that needs approval gets its own approval cycle. A rejection or expiry raises `GovernanceHaltError`. A blocking HTTP call made directly inside an `async` tool cannot wait on the event loop: it fails closed with `OpenBoxConfigError`; use the client's async API or `asyncio.to_thread`.
 
 #### Conflict with DeepAgents `interrupt_on`
 
@@ -368,7 +369,7 @@ agent = create_deep_agent(model="gpt-4o-mini", tools=[...], interrupt_on=["task"
 
 Behavior Rules detect patterns across tool call sequences within a session — rate limits, unusual sequences, repeated high-risk dispatches. They're configured in the dashboard and enforced by the OpenBox Activity Governance Engine (AGE).
 
-The SDK instruments HTTP clients when the middleware is created. Each HTTP call a tool makes (a subagent's included, under its `task` call) is sent to Core as a hook evaluation of that tool's activity.
+The SDK instruments HTTP clients when the first middleware in the process is created. An HTTP call made inside a tool call, a model call or a subagent's `task` call is sent to Core as a hook evaluation of that activity, including a call the tool offloads with `asyncio.to_thread` or `loop.run_in_executor(None, ...)`. These are **not** governed: calls in a thread the tool starts itself (`threading.Thread`, its own `ThreadPoolExecutor`), calls in a tool listed in `skip_tool_types`, and calls made outside any tool or model call.
 
 ---
 
@@ -468,7 +469,7 @@ except ApprovalExpiredError as e:
 | `ApprovalExpiredError` | HITL approval expired server-side |
 | `OpenBoxAuthError` | API key is invalid or unauthorized |
 
-**When Core refuses or cannot answer.** These rules come from `openbox-langgraph-sdk-python`, which sends every governance request:
+**When Core refuses or cannot answer.** These rules come from `openbox-langgraph-sdk-python` (lifecycle events) and `openbox-sdk-python` (hook evaluations), which send every governance request:
 - A refusal (HTTP 401, 402 or 403, or a body with `refusal: true`) always blocks with `GovernanceBlockedError`, whatever `on_api_error` says, and is not retried. The error carries Core's message and reason, and the upgrade link when Core sends one.
 - A 2xx reply with no valid verdict blocks under every `on_api_error`.
 - A failure to obtain or attach credentials blocks.
@@ -480,7 +481,7 @@ except ApprovalExpiredError as e:
 
 ### Multi-turn sessions
 
-Use a stable `thread_id` across turns. The SDK generates a fresh `workflow_id` per call internally — your code just passes the same `thread_id`:
+Use a stable `thread_id` across turns. The SDK generates a fresh `workflow_id` per call internally (`<thread_id>-<8 hex>`) — your code just passes the same `thread_id`:
 
 ```python
 config = {"configurable": {"thread_id": "user-42-session-7"}}
@@ -515,7 +516,7 @@ middleware = create_openbox_middleware(
 
 ### Sync mode
 
-The middleware supports both `ainvoke()` (async) and `invoke()` (sync). When using sync mode, governance calls automatically use sync `httpx.Client` and a cached thread pool to avoid `asyncio.run()` teardown issues.
+The middleware supports both `ainvoke()` (async) and `invoke()` (sync). When using sync mode, governance calls automatically use sync `httpx.Client` and a cached thread pool to avoid `asyncio.run()` teardown issues. Sync tools and model calls run in a worker thread with a copy of the caller's context, so a hook approval inside them can wait. See [Sync mode inside a running event loop](#sync-mode-inside-a-running-event-loop).
 
 ```python
 # Async (preferred)
@@ -564,6 +565,24 @@ A rule like "block if `search_web` exceeds 10 calls per session" only counts dir
 ### Behavior Rules don't span `ainvoke` calls
 
 Each `ainvoke` is a separate governance session with a new `workflow_id`. Behavior Rules track patterns **within a single invocation only**. Cross-turn pattern detection is not yet supported.
+
+---
+
+### One hook runtime per process
+
+The base SDK keeps a single active hook runtime per process, so every `OpenBoxMiddleware` in a process shares one. Building a middleware whose Core URL, API key, timeout, identity or `on_api_error` differs from the one already armed raises `OpenBoxConfigError`: its hooks would otherwise be evaluated with the other middleware's settings. `create_openbox_graph_handler` arms its own runtime, so do not use it and the middleware in the same process. Hook approvals poll at the `hitl` interval of the middleware that built the runtime.
+
+---
+
+### Sync mode inside a running event loop
+
+When `invoke()` is called from a thread that already runs an event loop (a notebook, an async web framework), the middleware runs each governance step on a one-worker thread pool and blocks the caller until it returns. An entry `REQUIRE_APPROVAL` therefore blocks that event loop, and every other sync turn of the same middleware, until the decision. Use `ainvoke()` there.
+
+---
+
+### PII redaction with several human messages
+
+A guardrail's redacted prompt is the redacted text of every human message the call sent, and the SDK writes it into the last human message. When an earlier human message carried the PII, the model still receives that earlier message unredacted.
 
 ---
 
