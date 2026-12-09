@@ -73,7 +73,7 @@ def _approval_decision(exc: BaseException) -> BaseException | None:
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, _APPROVAL_DECISIONS):
-            return cause
+            return cause  # type: ignore[no-any-return]
         cause = cause.__cause__ or cause.__context__
     return None
 

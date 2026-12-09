@@ -122,7 +122,7 @@ def _process_core_runtime(config: GovernanceConfig, gc: Any) -> OpenBoxRuntime:
                     )
                 return runtime
         before = get_hook_runtime()
-        runtime = create_core_runtime(
+        runtime: OpenBoxRuntime = create_core_runtime(
             config,
             api_url=gc.api_url,
             api_key=gc.api_key,
@@ -302,7 +302,7 @@ class OpenBoxMiddleware(AgentMiddleware):
         included).
         """
 
-        def _bridge():
+        def _bridge() -> Any:
             token = SYNC_BRIDGE.set(True)
             try:
                 return asyncio.run(coro)
