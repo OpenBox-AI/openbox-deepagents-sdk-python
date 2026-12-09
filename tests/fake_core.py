@@ -74,7 +74,10 @@ class FakeCore:
 
 
 class ScriptedModel(GenericFakeChatModel):
-    """Replies with the given messages in turn; ``bind_tools`` is a no-op."""
+    """Replies with the given messages in turn; ``bind_tools`` is a no-op.
+    Never streams, so a tool-call reply with no text survives event streaming."""
+
+    disable_streaming: bool = True
 
     def bind_tools(self, tools: Any, **_kwargs: Any) -> ScriptedModel:
         return self
