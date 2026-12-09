@@ -1,0 +1,113 @@
+"""Hook governance inside tools, on the base SDK's instrumentation.
+
+A real agent runs a real tool that makes an HTTP call. The call's hook must
+reach Core as part of that tool's activity, and a hook BLOCK must stop the
+call before the request leaves the process.
+"""
+
+from __future__ import annotations
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx
+import pytest
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import tool
+from openbox_langgraph.errors import GovernanceBlockedError
+
+from tests.fake_core import tool_call_then_answer
+
+
+@pytest.fixture
+def target():
+    """An HTTP endpoint the tool calls; counts the requests that reach it."""
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", hits
+    server.shutdown()
+    server.server_close()
+
+
+def _fetch_tools(url):
+    @tool
+    async def fetch_async(path: str) -> str:
+        """Fetch a path."""
+        async with httpx.AsyncClient() as client:
+            return (await client.get(f"{url}{path}")).text
+
+    @tool
+    def fetch_sync(path: str) -> str:
+        """Fetch a path."""
+        with httpx.Client() as client:
+            return client.get(f"{url}{path}").text
+
+    return {"async": fetch_async, "sync": fetch_sync}
+
+
+def _run(agent, mode):
+    turn = {"messages": [HumanMessage("fetch it")]}
+    config = {"configurable": {"thread_id": f"hooks-{mode}"}}
+    if mode == "async":
+        import asyncio
+
+        return asyncio.run(agent.ainvoke(turn, config))
+    return agent.invoke(turn, config)
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_hook_inside_a_tool_is_governed_as_that_tool(fake_core, make_middleware, target, mode):
+    url, hits = target
+    fetch = _fetch_tools(url)[mode]
+    agent = create_agent(
+        tool_call_then_answer(fetch.name, {"path": "/allowed"}),
+        tools=[fetch],
+        middleware=[make_middleware()],
+    )
+
+    _run(agent, mode)
+
+    assert hits == ["/allowed"]
+    tool_start = next(
+        e for e in fake_core.events
+        if e["event_type"] == "ActivityStarted" and e.get("activity_type") == fetch.name
+        and not e.get("hook_trigger")
+    )
+    hooks = [e for e in fake_core.events if e.get("hook_trigger")]
+    assert hooks, "the tool's HTTP call reached Core as no hook at all"
+    assert {h["activity_id"] for h in hooks} == {tool_start["activity_id"]}
+    assert hooks[0]["activity_input"] == tool_start["activity_input"]
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_hook_block_stops_the_call_before_it_is_sent(fake_core, make_middleware, target, mode):
+    url, hits = target
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "no egress"} if e.get("hook_trigger")
+        else {"verdict": "allow"}
+    )
+    fetch = _fetch_tools(url)[mode]
+    agent = create_agent(
+        tool_call_then_answer(fetch.name, {"path": "/forbidden"}),
+        tools=[fetch],
+        middleware=[make_middleware()],
+    )
+
+    with pytest.raises(GovernanceBlockedError):
+        _run(agent, mode)
+
+    assert hits == []

@@ -51,10 +51,9 @@ def create_openbox_middleware(
         validate: If True, validates the API key against the server on startup.
         known_subagents: Subagent names from ``create_deep_agent(subagents=[...])``.
             Defaults to ``["general-purpose"]``.
-        sqlalchemy_engine: Optional SQLAlchemy Engine instance to instrument for DB
-            governance. Required when the engine is created before the middleware
-            (e.g. ``SQLDatabase.from_uri()``). Without this, only engines created
-            after middleware initialization will be instrumented.
+        sqlalchemy_engine: Accepted for compatibility; no longer needed. DB hook
+            governance listens on every SQLAlchemy ``Engine``, including engines
+            created before the middleware (e.g. ``SQLDatabase.from_uri()``).
         **kwargs: Additional keyword arguments forwarded to ``OpenBoxMiddlewareOptions``.
 
     Returns:

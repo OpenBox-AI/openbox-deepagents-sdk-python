@@ -3,9 +3,9 @@
 Replaces the astream_events-based handler with clean middleware hooks that fire
 at exact execution points in the agent lifecycle:
 
-    abefore_agent  → WorkflowStarted + SignalReceived + pre-screen guardrails
+    abefore_agent  → SignalReceived + WorkflowStarted + pre-screen guardrails
     awrap_model_call → LLMStarted (PII redaction) → Model → LLMCompleted
-    awrap_tool_call  → ToolStarted → Tool (OTel spans) → ToolCompleted
+    awrap_tool_call  → ToolStarted → Tool (hook governance) → ToolCompleted
     aafter_agent   → WorkflowCompleted + cleanup
 
 Usage:
@@ -27,10 +27,12 @@ from langchain.agents.middleware.types import AgentMiddleware, ModelRequest
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from openbox_langgraph.client import GovernanceClient
 from openbox_langgraph.config import GovernanceConfig, get_global_config, merge_config
+from openbox_langgraph.core_runtime import create_core_runtime
 from openbox_langgraph.types import GovernanceVerdictResponse
 
 if TYPE_CHECKING:
-    from openbox_langgraph.span_processor import WorkflowSpanProcessor
+    from openbox_core.context import ContextStore
+    from openbox_core.runtime import OpenBoxRuntime
 
 _logger = logging.getLogger(__name__)
 
@@ -51,7 +53,7 @@ class OpenBoxMiddlewareOptions:
     known_subagents: list[str] = field(default_factory=lambda: ["general-purpose"])
     tool_type_map: dict[str, str] = field(default_factory=dict)
     skip_tool_types: set[str] = field(default_factory=set)
-    sqlalchemy_engine: Any = None
+    sqlalchemy_engine: Any = None  # compatibility only: every Engine is instrumented
     send_chain_start_event: bool = True
     send_chain_end_event: bool = True
     send_llm_start_event: bool = True
@@ -70,7 +72,7 @@ class OpenBoxMiddleware(AgentMiddleware):
     Hooks map directly to the governance event lifecycle:
     - abefore_agent: session setup (WorkflowStarted, SignalReceived, pre-screen)
     - awrap_model_call: LLM governance (LLMStarted/Completed, PII redaction)
-    - awrap_tool_call: tool governance (ToolStarted/Completed, SpanProcessor ctx)
+    - awrap_tool_call: tool governance (ToolStarted/Completed, hook governance)
     - aafter_agent: session close (WorkflowCompleted, cleanup)
     """
 
@@ -104,31 +106,28 @@ class OpenBoxMiddleware(AgentMiddleware):
             on_api_error=self._config.on_api_error,
             agent_did=gc.agent_did,
             agent_private_key=gc.agent_private_key,
+            workload_private_key=gc.workload_private_key,
         )
 
-        # OTel span processor for hook-level governance
-        self._span_processor: WorkflowSpanProcessor | None = None
+        # Hook governance (HTTP/DB/file calls inside tools and model calls)
+        # runs on the base SDK's instrumentation, built exactly as the
+        # LangGraph handler builds it. The hooks find their activity through
+        # this runtime's context store, bound around each call in
+        # middleware_hooks._run_in_activity.
+        self._core_runtime: OpenBoxRuntime | None = None
+        self._context_store: ContextStore | None = None
         if gc.api_url and gc.api_key:
-            from openbox_langgraph.otel_setup import setup_opentelemetry_for_governance
-            from openbox_langgraph.span_processor import WorkflowSpanProcessor as WSP
-            self._span_processor = WSP()
-            setup_opentelemetry_for_governance(
-                span_processor=self._span_processor,
+            self._core_runtime = create_core_runtime(
+                self._config,
                 api_url=gc.api_url,
                 api_key=gc.api_key,
-                ignored_urls=[gc.api_url],
-                api_timeout=gc.governance_timeout,
-                on_api_error=self._config.on_api_error,
-                instrument_file_io=True,
-                sqlalchemy_engine=opts.sqlalchemy_engine,
+                governance_timeout=gc.governance_timeout,
                 agent_did=gc.agent_did,
                 agent_private_key=gc.agent_private_key,
+                workload_private_key=gc.workload_private_key,
+                extra_ignored_urls={gc.api_url},
             )
-            # Suppress harmless OTel context detach errors from asyncio.Task
-            # boundaries in LangGraph — the token was attached in one task
-            # but detached in another, which ContextVar rejects.
-            logging.getLogger("opentelemetry.context").setLevel(logging.CRITICAL)
-            _logger.debug("[OpenBox] OTel HTTP governance hooks enabled (middleware)")
+            self._context_store = self._core_runtime.context_store
 
         self._known_subagents: frozenset[str] = frozenset(opts.known_subagents)
 
@@ -226,8 +225,6 @@ class OpenBoxMiddleware(AgentMiddleware):
     def before_agent(self, state, runtime) -> dict[str, Any] | None:
         """Sync session setup: delegates to async via _run_async."""
         self._sync_mode = True
-        if self._span_processor:
-            self._span_processor.set_sync_mode(True)
         from openbox_deepagent.middleware_hooks import handle_before_agent
         return self._run_async(handle_before_agent(self, state, runtime))
 
@@ -238,97 +235,24 @@ class OpenBoxMiddleware(AgentMiddleware):
         return None
 
     def wrap_model_call(self, request: ModelRequest, handler) -> Any:
-        """Sync LLM governance with direct OTel span in current thread.
-
-        Creates OTel span and registers trace_id in the sync thread so httpx
-        hooks can find the activity context (avoids asyncio.run ContextVar
-        fragmentation).
-        """
-        from opentelemetry import context as otel_ctx
-        from opentelemetry import trace as otel_tr
-
+        """Sync LLM governance. The sync model call runs inside the async
+        governance handler, so the activity it binds reaches the call's hooks."""
         from openbox_deepagent.middleware_hooks import handle_wrap_model_call
 
-        # Create OTel span in sync thread for httpx hook visibility
-        tracer = otel_tr.get_tracer("openbox-deepagent")
-        span = tracer.start_span("llm.call.sync", kind=otel_tr.SpanKind.INTERNAL)
-        token = otel_ctx.attach(otel_tr.set_span_in_context(span))
-        trace_id = span.get_span_context().trace_id
-        activity_id = None
+        async def async_handler(req):
+            return handler(req)
 
-        try:
-            # Run the async governance handler — it will register its own
-            # trace_id via _run_with_otel_context, but we also register the
-            # sync thread's trace_id so httpx sync hooks can find it
-            async def async_handler(req):
-                return handler(req)
-
-            async def _wrapped():
-                nonlocal activity_id
-                # Import here to get the activity_id from the handler
-                import uuid
-                activity_id = str(uuid.uuid4())
-                if self._span_processor and trace_id:
-                    self._span_processor.register_trace(trace_id, self._workflow_id, activity_id)
-                    self._span_processor.set_activity_context(self._workflow_id, activity_id, {
-                        "source": "workflow-telemetry",
-                        "workflow_id": self._workflow_id,
-                        "run_id": self._run_id,
-                        "event_type": "ActivityStarted",
-                        "activity_id": activity_id,
-                        "activity_type": "llm_call",
-                    })
-                return await handle_wrap_model_call(self, request, async_handler)
-
-            return self._run_async(_wrapped())
-        finally:
-            span.end()
-            try:
-                otel_ctx.detach(token)
-            except Exception:
-                pass
+        return self._run_async(handle_wrap_model_call(self, request, async_handler))
 
     def wrap_tool_call(self, request: ToolCallRequest, handler) -> Any:
-        """Sync tool governance with direct OTel span in current thread."""
-        from opentelemetry import context as otel_ctx
-        from opentelemetry import trace as otel_tr
-
+        """Sync tool governance. The sync tool runs inside the async governance
+        handler, so the activity it binds reaches the tool's hooks."""
         from openbox_deepagent.middleware_hooks import handle_wrap_tool_call
 
-        tracer = otel_tr.get_tracer("openbox-deepagent")
-        tool_name = (
-            request.tool_call.get("name", "tool")
-            if hasattr(request, "tool_call") else "tool"
-        )
-        span = tracer.start_span(f"tool.{tool_name}.sync", kind=otel_tr.SpanKind.INTERNAL)
-        token = otel_ctx.attach(otel_tr.set_span_in_context(span))
-        trace_id = span.get_span_context().trace_id
+        async def async_handler(req):
+            return handler(req)
 
-        try:
-            async def async_handler(req):
-                return handler(req)
-
-            # Register sync thread trace_id before running handler
-            if self._span_processor and trace_id:
-                import uuid
-                sync_activity_id = str(uuid.uuid4())
-                self._span_processor.register_trace(trace_id, self._workflow_id, sync_activity_id)
-                self._span_processor.set_activity_context(self._workflow_id, sync_activity_id, {
-                    "source": "workflow-telemetry",
-                    "workflow_id": self._workflow_id,
-                    "run_id": self._run_id,
-                    "event_type": "ActivityStarted",
-                    "activity_id": sync_activity_id,
-                    "activity_type": tool_name,
-                })
-
-            return self._run_async(handle_wrap_tool_call(self, request, async_handler))
-        finally:
-            span.end()
-            try:
-                otel_ctx.detach(token)
-            except Exception:
-                pass
+        return self._run_async(handle_wrap_tool_call(self, request, async_handler))
 
     # ─────────────────────────────────────────────────────────────
     # Async middleware hooks — for ainvoke()/astream() callers
@@ -337,8 +261,6 @@ class OpenBoxMiddleware(AgentMiddleware):
     async def abefore_agent(self, state, runtime) -> dict[str, Any] | None:
         """Session setup: WorkflowStarted + SignalReceived + pre-screen guardrails."""
         self._sync_mode = False
-        if self._span_processor:
-            self._span_processor.set_sync_mode(False)
         from openbox_deepagent.middleware_hooks import handle_before_agent
         return await handle_before_agent(self, state, runtime)
 

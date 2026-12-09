@@ -14,6 +14,8 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from openbox_core.context import activity_scope
+from openbox_langgraph.activity_context_binding import build_activity_context
 from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
@@ -27,14 +29,11 @@ from openbox_langgraph.types import (
     safe_serialize,
 )
 from openbox_langgraph.verdict_handler import enforce_verdict
-from opentelemetry import context as otel_context
-from opentelemetry import trace as otel_trace
 
 from openbox_deepagent.subagent_resolver import (
     resolve_subagent_from_tool_call,
 )
 
-_tracer = otel_trace.get_tracer("openbox-deepagent")
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -78,13 +77,11 @@ async def _poll_approval_or_halt(
     activity_id: str,
     activity_type: str,
 ) -> None:
-    """Poll for HITL approval, clearing abort state first.
+    """Poll for HITL approval.
 
-    On rejection/expiry, clears SpanProcessor context and raises GovernanceHaltError.
-    On approval, returns normally so the caller can retry.
+    On rejection/expiry raises GovernanceHaltError. On approval, returns
+    normally so the caller can continue (or retry the activity).
     """
-    if mw._span_processor:
-        mw._span_processor.clear_activity_abort(mw._workflow_id, activity_id)
     try:
         await poll_until_decision(
             mw._client,
@@ -95,8 +92,6 @@ async def _poll_approval_or_halt(
             mw._config.hitl,
         )
     except (ApprovalRejectedError, ApprovalExpiredError) as e:
-        if mw._span_processor:
-            mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
         raise GovernanceHaltError(str(e)) from e
 
 
@@ -250,43 +245,46 @@ def _extract_response_metadata(response: Any) -> dict[str, Any]:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Helper: OTel context propagation across asyncio.Task boundaries
+# Helper: bind the activity for hook governance inside the call
 # ═══════════════════════════════════════════════════════════════════
 
-async def _run_with_otel_context(
+async def _run_in_activity(
     mw: OpenBoxMiddleware,
-    span_name: str,
     activity_id: str,
+    activity_type: str,
+    activity_input: Any,
     handler: Any,
     request: Any,
 ) -> Any:
-    """Execute handler inside an explicit OTel span to propagate trace context.
+    """Run ``handler(request)`` with this activity bound for hook governance.
 
-    LangGraph spawns asyncio.Tasks for tool/LLM execution. OTel trace context
-    breaks at Task boundaries — child spans get new trace_ids.
+    The base SDK's instrumentation (HTTP/DB/file hooks) resolves the activity a
+    hook belongs to from the runtime's ContextVar. Binding here, around the
+    call, reaches the tool or model body: an awaited coroutine, the tasks it
+    spawns and the executor thread of a sync tool all copy the ContextVar.
+    Hooks get the same ``activity_input`` as the ActivityStarted they belong
+    to, so an ``activity_input[0]`` rule reads the same value in both.
 
-    We manually manage attach/detach instead of using `start_as_current_span`
-    context manager because the `await handler(request)` may cross asyncio Task
-    boundaries, causing the detach token to be invalid in the new Task context.
-    The detach error is harmless but noisy — suppressing it here.
+    A hook stop marks the activity aborted (later hooks of the same call stop
+    too); the mark is dropped when the call returns, so an approved retry
+    starts clean.
     """
-    parent_ctx = otel_context.get_current()
-    span = _tracer.start_span(span_name, context=parent_ctx, kind=otel_trace.SpanKind.INTERNAL)
-    token = otel_context.attach(otel_trace.set_span_in_context(span, parent_ctx))
-
-    trace_id = span.get_span_context().trace_id
-    if mw._span_processor and trace_id:
-        mw._span_processor.register_trace(trace_id, mw._workflow_id, activity_id)
-
+    store = mw._context_store
+    if store is None:
+        return await handler(request)
+    ctx = build_activity_context(
+        config=mw._config,
+        workflow_id=mw._workflow_id,
+        run_id=mw._run_id,
+        activity_id=activity_id,
+        activity_type=activity_type,
+        activity_input=activity_input,
+    )
     try:
-        result = await handler(request)
-        return result
+        with activity_scope(ctx, store=store):
+            return await handler(request)
     finally:
-        span.end()
-        try:
-            otel_context.detach(token)
-        except Exception:
-            pass  # Token created in different asyncio context — safe to ignore
+        store.clear_activity_aborted(mw._workflow_id, activity_id)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -427,10 +425,6 @@ async def handle_after_agent(
         )
         await _evaluate(mw,wf_event)
 
-    # Cleanup SpanProcessor state
-    if mw._span_processor:
-        mw._span_processor.unregister_workflow(mw._workflow_id)
-
     return None
 
 
@@ -486,23 +480,14 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
         if gr.input_type == "activity_input" and gr.redacted_input is not None:
             _apply_pii_redaction(request.messages, gr.redacted_input)
 
-    # 5. Register SpanProcessor context for LLM call
-    if mw._span_processor:
-        mw._span_processor.set_activity_context(mw._workflow_id, activity_id, {
-            **base,
-            "event_type": "ActivityStarted",
-            "activity_id": activity_id,
-            "activity_type": "llm_call",
-        })
-
-    # 6. Execute model call (OTel span bridges asyncio.Task boundary)
+    # 5. Execute model call with the activity bound for hook governance
     #    Retry loop: hooks may return REQUIRE_APPROVAL multiple times (different
     #    span types). Each approval triggers a retry. No client-side deadline.
     start = time.monotonic()
     while True:
         try:
-            model_response = await _run_with_otel_context(
-                mw, "llm.call", activity_id, handler, request,
+            model_response = await _run_in_activity(
+                mw, activity_id, "llm_call", [{"prompt": prompt_text}], handler, request,
             )
             break  # success
         except GovernanceBlockedError as hook_err:
@@ -523,7 +508,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
             _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
     duration_ms = (time.monotonic() - start) * 1000
 
-    # 7. Send LLMCompleted
+    # 6. Send LLMCompleted
     _logger.debug(
         "[OpenBox] wrap_model_call AFTER: activity_id=%s "
         "duration=%.0fms send_llm_end=%s",
@@ -555,10 +540,6 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
         if resp is not None:
             enforce_verdict(resp, "llm_end")
 
-    # 8. Clear SpanProcessor context
-    if mw._span_processor:
-        mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
-
     return model_response
 
 
@@ -569,8 +550,9 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
 async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: Any) -> Any:
     """Tool governance: ToolStarted → Tool (OTel spans) → ToolCompleted.
 
-    Wraps each tool execution. Manages SpanProcessor context for OTel span
-    capture during tool execution (HTTP/DB/file governance hooks).
+    Wraps each tool execution. Binds the activity around the tool body so
+    HTTP/DB/file hooks inside it (subagents included) are governed as part
+    of this tool call.
     """
     tool_name = request.tool_call["name"]
     tool_args = request.tool_call.get("args", {})
@@ -593,18 +575,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
 
     # === BEFORE TOOL CALL ===
 
-    # 4. Register SpanProcessor context for all tools (including subagents)
-    # Subagent internal HTTP/DB/file calls should trigger hook-level governance
-    if mw._span_processor:
-        activity_context = {
-            **base,
-            "event_type": "ActivityStarted",
-            "activity_id": activity_id,
-            "activity_type": tool_name,
-        }
-        mw._span_processor.set_activity_context(mw._workflow_id, activity_id, activity_context)
-
-    # 5. Send ToolStarted + enforce verdict
+    # 4. Send ToolStarted + enforce verdict
     _logger.debug("[OpenBox] ToolStarted SENDING: tool=%s activity_id=%s tool_type=%s subagent=%s",
                   tool_name, activity_id, tool_type, subagent_name)
     if mw._config.send_tool_start_event:
@@ -623,24 +594,9 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if response is not None:
             result = enforce_verdict(response, "tool_start")
             if result.requires_hitl:
-                try:
-                    await poll_until_decision(
-                        mw._client,
-                        HITLPollParams(
-                            workflow_id=mw._workflow_id,
-                            run_id=mw._run_id,
-                            activity_id=activity_id,
-                            activity_type=tool_name,
-                        ),
-                        mw._config.hitl,
-                    )
-                except (ApprovalRejectedError, ApprovalExpiredError) as e:
-                    # Clear SpanProcessor before raising
-                    if mw._span_processor:
-                        mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
-                    raise GovernanceHaltError(str(e)) from e
+                await _poll_approval_or_halt(mw, activity_id, tool_name)
 
-    # === TOOL CALL (OTel span bridges asyncio.Task boundary) ===
+    # === TOOL CALL (activity bound for hook governance) ===
     # Retry loop: if a hook returns REQUIRE_APPROVAL, poll for approval and retry.
     # Loops until the tool succeeds or a non-approval error occurs.
     # poll_until_decision has no deadline — OpenBox server controls expiration.
@@ -648,8 +604,8 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
     start = time.monotonic()
     while True:
         try:
-            tool_result = await _run_with_otel_context(
-                mw, f"tool.{tool_name}", activity_id, handler, request,
+            tool_result = await _run_in_activity(
+                mw, activity_id, tool_name, enriched_input, handler, request,
             )
             break  # success — exit retry loop
         except GovernanceBlockedError as hook_err:
@@ -659,8 +615,6 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                     tool_name, hook_err.verdict,
                 )
                 duration_ms = (time.monotonic() - start) * 1000
-                if mw._span_processor:
-                    mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
                 if mw._config.send_tool_end_event:
                     failed_event = LangChainGovernanceEvent(
                         **_base_event_fields(mw),
@@ -697,8 +651,6 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
                     tool_name, activity_id, exc,
                 )
                 duration_ms = (time.monotonic() - start) * 1000
-                if mw._span_processor:
-                    mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
                 if mw._config.send_tool_end_event:
                     failed_event = LangChainGovernanceEvent(
                         **_base_event_fields(mw),
@@ -724,11 +676,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
 
     # === AFTER TOOL CALL ===
 
-    # 6. Clear SpanProcessor context
-    if mw._span_processor:
-        mw._span_processor.clear_activity_context(mw._workflow_id, activity_id)
-
-    # 7. Send ToolCompleted + enforce verdict
+    # 5. Send ToolCompleted + enforce verdict
     _logger.debug(
         "[OpenBox] ToolCompleted PREPARING: tool=%s activity_id=%s-c",
         tool_name, activity_id,
@@ -766,18 +714,6 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if resp is not None:
             result = enforce_verdict(resp, "tool_end")
             if result.requires_hitl:
-                try:
-                    await poll_until_decision(
-                        mw._client,
-                        HITLPollParams(
-                            workflow_id=mw._workflow_id,
-                            run_id=mw._run_id,
-                            activity_id=f"{activity_id}-c",
-                            activity_type=tool_name,
-                        ),
-                        mw._config.hitl,
-                    )
-                except (ApprovalRejectedError, ApprovalExpiredError) as e:
-                    raise GovernanceHaltError(str(e)) from e
+                await _poll_approval_or_halt(mw, f"{activity_id}-c", tool_name)
 
     return tool_result
