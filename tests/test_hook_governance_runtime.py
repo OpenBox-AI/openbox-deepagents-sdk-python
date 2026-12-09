@@ -13,7 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 from langchain.agents import create_agent
-from langchain_core.messages import HumanMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from openbox_langgraph.errors import GovernanceBlockedError
 
@@ -59,8 +61,8 @@ def _fetch_tools(url):
     return {"async": fetch_async, "sync": fetch_sync}
 
 
-def _run(agent, mode):
-    turn = {"messages": [HumanMessage("fetch it")]}
+def _run(agent, mode, message=None):
+    turn = {"messages": [message or HumanMessage("fetch it")]}
     config = {"configurable": {"thread_id": f"hooks-{mode}"}}
     if mode == "async":
         import asyncio
@@ -119,7 +121,6 @@ def test_hook_inside_a_subagent_is_governed_as_the_task_call(fake_core, make_mid
     """A subagent runs inside the ``task`` tool body, so its HTTP calls are
     hooks of that ``task`` activity, and a hook BLOCK stops them."""
     from deepagents import create_deep_agent
-    from langchain_core.messages import AIMessage
 
     from tests.fake_core import ScriptedModel
 
@@ -157,3 +158,47 @@ def test_hook_inside_a_subagent_is_governed_as_the_task_call(fake_core, make_mid
     hooks = [e for e in fake_core.events if e.get("hook_trigger")]
     assert hooks
     assert {h["activity_id"] for h in hooks} == {task_start["activity_id"]}
+
+
+class HttpModel(BaseChatModel):
+    """A chat model whose call is an HTTP request, as every provider's is."""
+
+    url: str
+
+    @property
+    def _llm_type(self) -> str:
+        return "http-model"
+
+    def bind_tools(self, tools, **_kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        raise NotImplementedError
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        async with httpx.AsyncClient() as client:
+            await client.get(f"{self.url}/llm")
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+
+IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+
+def test_image_only_prompt_model_provider_call_is_governed(fake_core, make_middleware, target):
+    """Pre-existing: a model call with no human text ran outside any activity,
+    so its provider request was never a hook."""
+    url, hits = target
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "no egress"} if e.get("hook_trigger")
+        else {"verdict": "allow"}
+    )
+    agent = create_agent(HttpModel(url=url), tools=[], middleware=[make_middleware()])
+
+    with pytest.raises(GovernanceBlockedError):
+        _run(agent, "async", HumanMessage(content=[IMAGE]))
+
+    assert hits == []
+    llm_start = next(e for e in fake_core.events if e.get("activity_type") == "llm_call"
+                     and e["event_type"] == "ActivityStarted" and not e.get("hook_trigger"))
+    hooks = [e for e in fake_core.events if e.get("hook_trigger")]
+    assert {h["activity_id"] for h in hooks} == {llm_start["activity_id"]}

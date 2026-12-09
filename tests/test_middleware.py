@@ -388,14 +388,15 @@ class TestWrapModelCall:
         assert calls[0][0][0].event_type == "LLMCompleted"
 
     @pytest.mark.asyncio
-    async def test_skips_empty_prompt(self, middleware, model_handler):
+    async def test_governs_a_call_without_human_text(self, middleware, model_handler):
         req = MagicMock()
         req.state = _turn_state()
         req.messages = [MagicMock(type="system", content="You are a bot")]
 
         await handle_wrap_model_call(middleware, req, model_handler)
         model_handler.assert_called_once()
-        middleware._client.evaluate_event.assert_not_called()
+        started = middleware._client.evaluate_event.call_args_list[0][0][0]
+        assert (started.event_type, started.prompt) == ("LLMStarted", "")
 
     @pytest.mark.asyncio
     async def test_calls_handler(self, middleware, model_request, model_handler):

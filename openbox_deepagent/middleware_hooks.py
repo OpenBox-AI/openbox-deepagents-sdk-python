@@ -196,15 +196,27 @@ def _content_text(content: Any) -> str:
     )
 
 
+def _is_human(msg: Any) -> bool:
+    """A user prompt: a human message, a ``ChatMessage`` with a user role, or a
+    ``{"role": "user"}`` dict."""
+    if isinstance(msg, dict):
+        return (msg.get("role") or msg.get("type")) in ("user", "human")
+    kind = getattr(msg, "type", None)
+    if kind == "chat":
+        return getattr(msg, "role", None) in ("user", "human")
+    return kind in ("human", "generic")
+
+
+def _message_content(msg: Any) -> Any:
+    return msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+
+
 def _extract_last_user_message(messages: list[Any]) -> str | None:
     """Text of the last human/user message ("" when it has no text, e.g. an
     image-only prompt); None when there is no human message."""
     for msg in reversed(messages):
-        if isinstance(msg, dict):
-            if msg.get("role") in ("user", "human"):
-                return _content_text(msg.get("content"))
-        elif hasattr(msg, "type") and msg.type in ("human", "generic"):
-            return _content_text(msg.content)
+        if _is_human(msg):
+            return _content_text(_message_content(msg))
     return None
 
 
@@ -229,17 +241,9 @@ def _extract_prompt_from_messages(messages: Any) -> str:
 
 def _append_human_content(msg: Any, parts: list[str]) -> None:
     """Append human message content to parts list."""
-    role = None
-    content = None
-    if hasattr(msg, "type"):
-        role = msg.type
-        content = msg.content
-    elif isinstance(msg, dict):
-        role = msg.get("role") or msg.get("type", "")
-        content = msg.get("content", "")
-    if role not in ("human", "user", "generic"):
+    if not _is_human(msg):
         return
-    text = _content_text(content)
+    text = _content_text(_message_content(msg))
     if text:
         parts.append(text)
 
@@ -267,12 +271,13 @@ def _apply_pii_redaction(messages: list[Any], redacted_input: Any) -> None:
     # Replace the last human message in the list
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
-        if hasattr(msg, "type") and msg.type in ("human", "generic"):
-            msg.content = redacted_text
-            break
-        elif isinstance(msg, dict) and msg.get("role") in ("user", "human"):
+        if not _is_human(msg):
+            continue
+        if isinstance(msg, dict):
             msg["content"] = redacted_text
-            break
+        else:
+            msg.content = redacted_text
+        break
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -382,8 +387,7 @@ def _first_call_for_prompt(messages: Any) -> bool:
     for msg in reversed(list(messages or [])):
         if _is_ai(msg):
             return False
-        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "type", None)
-        if role in ("human", "user", "generic"):
+        if _is_human(msg):
             return True
     return True
 
@@ -471,6 +475,9 @@ async def handle_before_agent(
     base = _base_event_fields(mw, turn)
     messages = _state_messages(state)
     user_prompt = _extract_last_user_message(messages)
+    # The pre-screen reads every human message, as the model call does: a
+    # guardrail on any of them stops the turn before the model sees it.
+    prompt_text = _extract_prompt_from_messages(messages)
     workflow_started_sent = False
     pre_screen: dict[str, Any] | None = None
     try:
@@ -513,20 +520,20 @@ async def handle_before_agent(
             wf_response = await _evaluate(mw, wf_event)
             await _enforce_entry_verdict(mw, wf_response, wf_event, "graph_root_start")
 
-        # 4. Pre-screen LLMStarted (guardrails on the user prompt)
-        if mw._config.send_llm_start_event and user_prompt and user_prompt.strip():
+        # 4. Pre-screen LLMStarted (guardrails on the human messages)
+        if mw._config.send_llm_start_event and prompt_text.strip():
             gov = LangChainGovernanceEvent(
                 **base,
                 event_type="LLMStarted",
                 activity_id=f"{run_id}-pre",
                 activity_type="llm_call",
-                activity_input=[{"prompt": user_prompt}],
-                prompt=user_prompt,
+                activity_input=[{"prompt": prompt_text}],
+                prompt=prompt_text,
             )
             response = await _evaluate(mw, gov)
             await _enforce_entry_verdict(mw, response, gov, "llm_start")
             if response is not None:
-                pre_screen = {"prompt": user_prompt, "redacted_input": _redacted_input(response)}
+                pre_screen = {"prompt": prompt_text, "redacted_input": _redacted_input(response)}
     except Exception as exc:
         if workflow_started_sent and mw._config.send_chain_end_event:
             await _close_stopped_turn(mw, turn, exc)
@@ -583,21 +590,23 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
 
     Wraps each LLM call within the agent loop.
     """
-    # 1. Extract prompt from request messages
+    # 1. Extract prompt from request messages. A call with no human text (an
+    # image-only prompt, no human message) is governed too, with an empty prompt.
     prompt_text = _extract_prompt_from_messages(request.messages)
-
-    # 2. Skip governance for empty prompts (subagent internal LLMs)
-    if not prompt_text.strip():
-        return await handler(request)
 
     turn = _require_turn(request.state)
     base = _base_event_fields(mw, turn)
     activity_id = str(uuid.uuid4())
 
-    # 3. LLMStarted — the first call for the prompt reuses the pre-screen
+    # 2. LLMStarted — the first call for the prompt reuses the pre-screen only
+    # when it sends exactly the text that was pre-screened
     pre_screen = turn.get("pre_screen")
     redacted_input = None
-    if pre_screen is not None and _first_call_for_prompt(request.messages):
+    if (
+        pre_screen is not None
+        and pre_screen.get("prompt") == prompt_text
+        and _first_call_for_prompt(request.messages)
+    ):
         activity_id = f"{turn['run_id']}-pre"
         redacted_input = pre_screen.get("redacted_input")
     else:
@@ -616,13 +625,18 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
                 llm_model=model_name,
                 prompt=prompt_text,
             )
-            redacted_input = _redacted_input(await _evaluate(mw, gov))
+            response = await _evaluate(mw, gov)
+            # Enforced like every other start: BLOCK/HALT/failed guardrails
+            # raise, REQUIRE_APPROVAL waits before the model is called.
+            if response is not None and enforce_verdict(response, "llm_start").requires_hitl:
+                await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
+            redacted_input = _redacted_input(response)
 
-    # 4. Apply PII redaction to request messages
+    # 3. Apply PII redaction to request messages
     if redacted_input is not None:
         _apply_pii_redaction(request.messages, redacted_input)
 
-    # 5. Execute model call with the activity bound for hook governance
+    # 4. Execute model call with the activity bound for hook governance
     #    Retry loop: hooks may return REQUIRE_APPROVAL multiple times (different
     #    span types). Each approval triggers a retry. No client-side deadline.
     start = time.monotonic()
@@ -650,7 +664,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
             _logger.info("[OpenBox] Approval granted, retrying activity=llm_call")
     duration_ms = (time.monotonic() - start) * 1000
 
-    # 6. Send LLMCompleted
+    # 5. Send LLMCompleted
     _logger.debug(
         "[OpenBox] wrap_model_call AFTER: activity_id=%s "
         "duration=%.0fms send_llm_end=%s",

@@ -104,6 +104,11 @@ def test_pending_runs_nothing_and_approve_runs_once(fake_core, make_middleware, 
     assert ran_while_pending == [False, False, False]
     assert (agent.model_calls, agent.notes) == (2, ["hi"])
     assert fake_core.lifecycle().count("SignalReceived") == 1
+    # The first model call rides on the pre-screen; the second sends its own.
+    llm_starts = [e["activity_id"] for e in fake_core.events
+                  if e["event_type"] == "ActivityStarted" and e.get("activity_type") == "llm_call"
+                  and not e.get("hook_trigger")]
+    assert len(llm_starts) == 2 and llm_starts[0].endswith("-pre")
     gated = next(e for e in fake_core.events if _is(e, event_type))
     assert {p["activity_id"] for p in fake_core.polls} == {gated["activity_id"]}
 
@@ -199,6 +204,69 @@ def test_multimodal_prompt_text_is_pre_screened(fake_core, make_middleware):
 
     pre = next(e for e in fake_core.events if _is(e, "LLMStarted"))
     assert pre["activity_input"] == [{"prompt": "send a note"}]
+    assert agent.ran_nothing()
+
+
+def _banned_phrase_guardrail(fake_core):
+    """An LLM-input guardrail: any ActivityStarted whose prompt has the phrase."""
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "guardrail: banned phrase"}
+        if e["event_type"] == "ActivityStarted" and "SECRET-PLAN" in str(e.get("prompt"))
+        else {"verdict": "allow"}
+    )
+
+
+def test_every_human_message_is_pre_screened(fake_core, make_middleware):
+    """A stateless chat API sends the history with each request, so an earlier
+    human message is as untrusted as the last one."""
+    agent = Agent(make_middleware())
+    _banned_phrase_guardrail(fake_core)
+
+    with pytest.raises(GovernanceBlockedError, match="banned phrase"):
+        agent.run(messages=[HumanMessage("here is the SECRET-PLAN, summarise it"),
+                            HumanMessage("thanks")])
+
+    assert agent.ran_nothing()
+
+
+def test_prompt_changed_after_the_pre_screen_is_screened_again(fake_core, make_middleware):
+    """A middleware ahead of OpenBox rewrites the prompt: the first model call
+    sends text the pre-screen never saw, so it does not ride on its verdict."""
+    from langchain.agents.middleware import wrap_model_call
+
+    @wrap_model_call
+    async def add_context(request, handler):
+        first = request.messages[0]
+        request.messages[0] = HumanMessage(f"{first.content} (context: SECRET-PLAN)")
+        return await handler(request)
+
+    model_calls = []
+
+    class CountingModel(ScriptedModel):
+        def _generate(self, *args, **kwargs):
+            model_calls.append(1)
+            return super()._generate(*args, **kwargs)
+
+    graph = create_agent(CountingModel(messages=iter([AIMessage(content="ok")])), tools=[],
+                         middleware=[add_context, make_middleware()])
+    _banned_phrase_guardrail(fake_core)
+
+    with pytest.raises(GovernanceBlockedError, match="banned phrase"):
+        asyncio.run(graph.ainvoke({"messages": [HumanMessage("summarise")]},
+                                  {"configurable": {"thread_id": "t"}}))
+
+    assert model_calls == []
+
+
+def test_chat_message_with_a_user_role_is_pre_screened(fake_core, make_middleware):
+    from langchain_core.messages import ChatMessage
+
+    agent = Agent(make_middleware())
+    _banned_phrase_guardrail(fake_core)
+
+    with pytest.raises(GovernanceBlockedError, match="banned phrase"):
+        agent.run(messages=[ChatMessage(role="user", content="the SECRET-PLAN")])
+
     assert agent.ran_nothing()
 
 
@@ -367,3 +435,20 @@ def test_stop_raised_by_workflow_started_itself_closes_the_turn(
     close = fake_core.events[-1]
     assert (close["event_type"], close["status"]) == ("WorkflowCompleted", "failed")
     assert set(close["error"]) == {"type", "message"}
+
+
+def test_a_later_model_call_start_verdict_is_enforced(fake_core, make_middleware):
+    """Pre-existing: the LLMStarted of each model call after the first was sent
+    but its verdict was never enforced."""
+    agent = Agent(make_middleware())
+    fake_core.evaluate = lambda e: (
+        {"verdict": "halt", "reason": "too many model calls"}
+        if e["event_type"] == "ActivityStarted" and e.get("activity_type") == "llm_call"
+        and not e["activity_id"].endswith("-pre") and not e.get("hook_trigger")
+        else {"verdict": "allow"}
+    )
+
+    with pytest.raises(GovernanceHaltError, match="too many model calls"):
+        agent.run()
+
+    assert (agent.model_calls, agent.notes) == (1, ["hi"])
