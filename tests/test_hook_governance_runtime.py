@@ -111,3 +111,49 @@ def test_hook_block_stops_the_call_before_it_is_sent(fake_core, make_middleware,
         _run(agent, mode)
 
     assert hits == []
+
+
+@pytest.mark.parametrize("verdict", ["allow", "block"])
+def test_hook_inside_a_subagent_is_governed_as_the_task_call(fake_core, make_middleware, target,
+                                                             verdict):
+    """A subagent runs inside the ``task`` tool body, so its HTTP calls are
+    hooks of that ``task`` activity, and a hook BLOCK stops them."""
+    from deepagents import create_deep_agent
+    from langchain_core.messages import AIMessage
+
+    from tests.fake_core import ScriptedModel
+
+    url, hits = target
+    if verdict == "block":
+        fake_core.evaluate = lambda e: (
+            {"verdict": "block", "reason": "no egress"} if e.get("hook_trigger")
+            else {"verdict": "allow"}
+        )
+    # One scripted model serves the outer agent and the general-purpose subagent.
+    model = ScriptedModel(messages=iter([
+        AIMessage(content="", tool_calls=[{"name": "task", "id": "c1", "args": {
+            "description": "fetch /sub", "subagent_type": "general-purpose"}}]),
+        AIMessage(content="", tool_calls=[{"name": "fetch_async", "id": "c2",
+                                           "args": {"path": "/sub"}}]),
+        AIMessage(content="sub done"),
+        AIMessage(content="done"),
+    ]))
+    agent = create_deep_agent(
+        model=model, tools=[_fetch_tools(url)["async"]], middleware=[make_middleware()],
+    )
+
+    if verdict == "block":
+        with pytest.raises(GovernanceBlockedError):
+            _run(agent, "async")
+        assert hits == []
+    else:
+        _run(agent, "async")
+        assert hits == ["/sub"]
+
+    task_start = next(
+        e for e in fake_core.events
+        if e.get("activity_type") == "task" and not e.get("hook_trigger")
+    )
+    hooks = [e for e in fake_core.events if e.get("hook_trigger")]
+    assert hooks
+    assert {h["activity_id"] for h in hooks} == {task_start["activity_id"]}
