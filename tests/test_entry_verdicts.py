@@ -452,3 +452,34 @@ def test_a_later_model_call_start_verdict_is_enforced(fake_core, make_middleware
         agent.run()
 
     assert (agent.model_calls, agent.notes) == (1, ["hi"])
+
+
+@pytest.mark.parametrize("gate", ["SignalReceived", "tool start"])
+def test_wait_ends_at_the_approvals_expiry(fake_core, make_middleware, gate):
+    """The wait lasts as long as the approval the verdict opened: past its
+    approval_expiration_time with no decision (polls pending or failing), the
+    turn halts and nothing more runs."""
+    from datetime import UTC, datetime, timedelta
+
+    agent = Agent(make_middleware())
+    expires = (datetime.now(UTC) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    pending = {"verdict": "require_approval", "approval_expiration_time": expires}
+
+    def gated(e):
+        if gate == "SignalReceived":
+            return e["event_type"] == "SignalReceived"
+        return e["event_type"] == "ActivityStarted" and e.get("activity_type") == "send_note"
+
+    fake_core.evaluate = lambda e: pending if gated(e) else {"verdict": "allow"}
+    fake_core.approval = lambda _p: (503, {"code": 503, "message": "approvals down"})
+
+    async def run():
+        return await asyncio.wait_for(agent.graph.ainvoke(
+            {"messages": [HumanMessage("please send a note")]},
+            {"configurable": {"thread_id": "expiry"}},
+        ), 20)
+
+    with pytest.raises(GovernanceHaltError, match="expired"):
+        asyncio.run(run())
+
+    assert agent.notes == []

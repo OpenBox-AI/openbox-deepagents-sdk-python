@@ -315,3 +315,38 @@ def test_hook_approval_resumes_the_tool_once(fake_core, make_middleware, target,
     with pytest.raises(GovernanceHaltError):
         run({"verdict": "halt", "reason": "no"})
     assert (payments, hits) == ([100], [])
+
+
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_hook_approval_wait_ends_at_its_expiry(fake_core, make_middleware, target, mode):
+    """A held call waits only as long as its approval lives: past the hook
+    verdict's approval_expiration_time with no decision (the approval endpoint
+    is down), the turn halts and the gated request is never sent."""
+    from datetime import UTC, datetime, timedelta
+
+    from openbox_langgraph.errors import GovernanceHaltError
+
+    url, hits = target
+    expires = (datetime.now(UTC) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    fake_core.evaluate = lambda e: (
+        {"verdict": "require_approval", "approval_expiration_time": expires}
+        if e.get("hook_trigger") and e["spans"][0].get("stage") != "completed"
+        else {"verdict": "allow"}
+    )
+    fake_core.approval = lambda _p: (503, {"code": 503, "message": "approvals down"})
+    fetch = _fetch_tools(url)[mode]
+    agent = create_agent(tool_call_then_answer(fetch.name, {"path": "/held"}), tools=[fetch],
+                         middleware=[make_middleware()])
+
+    def run():
+        if mode == "async":
+            return asyncio.run(asyncio.wait_for(agent.ainvoke(
+                {"messages": [HumanMessage("fetch it")]},
+                {"configurable": {"thread_id": "hook-expiry"}}), 20))
+        return agent.invoke({"messages": [HumanMessage("fetch it")]},
+                            {"configurable": {"thread_id": "hook-expiry"}})
+
+    with pytest.raises(GovernanceHaltError, match="expired"):
+        run()
+
+    assert hits == []

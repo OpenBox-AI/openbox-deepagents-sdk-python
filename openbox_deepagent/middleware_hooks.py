@@ -96,12 +96,15 @@ async def _poll_approval_or_halt(
     turn: dict[str, Any],
     activity_id: str,
     activity_type: str,
+    response: Any,
 ) -> None:
-    """Poll for HITL approval.
+    """Poll for HITL approval of the verdict ``response``.
 
-    On rejection, expiry or timeout raises GovernanceHaltError (cause chained).
-    A failed wait (e.g. a refusal) propagates as is. On approval, returns
-    normally so the caller can continue (or retry the activity).
+    The wait lasts as long as the approval: until its
+    ``approval_expiration_time`` (from the verdict, moved by any poll that
+    reports a later one) or ``hitl.max_wait_ms``. On rejection, expiry or
+    timeout raises GovernanceHaltError (cause chained). A failed wait (e.g. a
+    refusal) propagates as is. On approval, returns normally.
     """
     try:
         await poll_until_decision(
@@ -111,6 +114,7 @@ async def _poll_approval_or_halt(
                 activity_id=activity_id, activity_type=activity_type,
             ),
             mw._config.hitl,
+            expires_at=getattr(response, "approval_expiration_time", None),
         )
     except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
         raise GovernanceHaltError(str(e)) from e
@@ -133,7 +137,7 @@ async def _enforce_entry_verdict(
         # The event's own ids: the approval Core opened belongs to this event.
         turn = {"workflow_id": event.workflow_id, "run_id": event.run_id}
         await _poll_approval_or_halt(
-            mw, turn, event.activity_id or "", event.activity_type or ""
+            mw, turn, event.activity_id or "", event.activity_type or "", response
         )
 
 
@@ -671,7 +675,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
             # Enforced like every other start: BLOCK/HALT/failed guardrails
             # raise, REQUIRE_APPROVAL waits before the model is called.
             if response is not None and enforce_verdict(response, "llm_start").requires_hitl:
-                await _poll_approval_or_halt(mw, turn, activity_id, "llm_call")
+                await _poll_approval_or_halt(mw, turn, activity_id, "llm_call", response)
             redacted_input = _redacted_input(response)
 
     # 3. Apply PII redaction to request messages
@@ -781,7 +785,7 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if response is not None:
             result = enforce_verdict(response, "tool_start")
             if result.requires_hitl:
-                await _poll_approval_or_halt(mw, turn, activity_id, tool_name)
+                await _poll_approval_or_halt(mw, turn, activity_id, tool_name, response)
 
     # === TOOL CALL (activity bound for hook governance) ===
     # A hook's REQUIRE_APPROVAL waits inside the tool (the adapter's approval
@@ -860,6 +864,6 @@ async def handle_wrap_tool_call(mw: OpenBoxMiddleware, request: Any, handler: An
         if resp is not None:
             result = enforce_verdict(resp, "tool_end")
             if result.requires_hitl:
-                await _poll_approval_or_halt(mw, turn, f"{activity_id}-c", tool_name)
+                await _poll_approval_or_halt(mw, turn, f"{activity_id}-c", tool_name, resp)
 
     return tool_result
