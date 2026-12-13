@@ -141,7 +141,7 @@ def test_rejected_workflow_started_closes_the_turn_with_error_info(fake_core, ma
 
     assert agent.ran_nothing()
     close = fake_core.events[-1]
-    assert (close["event_type"], close["status"]) == ("WorkflowCompleted", "failed")
+    assert (close["event_type"], close["status"]) == ("WorkflowFailed", "failed")
     assert close["error"] == {"type": "GovernanceHaltError", "message": "no"}
 
 
@@ -173,7 +173,7 @@ def test_stop_raises_without_the_closing_event(fake_core, make_middleware, event
         agent.run()
 
     assert agent.ran_nothing()
-    assert "WorkflowCompleted" not in fake_core.lifecycle()
+    assert not {"WorkflowCompleted", "WorkflowFailed"} & set(fake_core.lifecycle())
 
 
 # ── Every prompt shape is governed ────────────────────────────────
@@ -295,7 +295,7 @@ def test_failed_close_does_not_hide_the_stop(
     def evaluate(e):
         if _is(e, "LLMStarted"):
             return {"verdict": "block", "reason": "unsafe prompt"}
-        if e["event_type"] == "WorkflowCompleted":
+        if e["event_type"] == "WorkflowFailed":
             return close_reply
         return {"verdict": "allow"}
 
@@ -304,7 +304,7 @@ def test_failed_close_does_not_hide_the_stop(
         agent.run()
 
     assert agent.ran_nothing()
-    assert fake_core.lifecycle()[-1] == "WorkflowCompleted"
+    assert fake_core.lifecycle()[-1] == "WorkflowFailed"
     # No action depended on the close: no fail-open alarm at ERROR.
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
@@ -433,7 +433,7 @@ def test_stop_raised_by_workflow_started_itself_closes_the_turn(
 
     assert agent.ran_nothing()
     close = fake_core.events[-1]
-    assert (close["event_type"], close["status"]) == ("WorkflowCompleted", "failed")
+    assert (close["event_type"], close["status"]) == ("WorkflowFailed", "failed")
     assert set(close["error"]) == {"type", "message"}
 
 

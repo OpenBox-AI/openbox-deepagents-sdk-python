@@ -308,14 +308,14 @@ class TestBeforeAgent:
             GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # SignalReceived
             GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # WorkflowStarted
             GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason="Blocked"),  # LLMStarted
-            GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # WorkflowCompleted(failed)
+            GovernanceVerdictResponse(verdict=Verdict.ALLOW),  # WorkflowFailed
         ])
         with pytest.raises(GovernanceBlockedError):
             await handle_before_agent(middleware, state_with_user_msg, runtime)
-        # Should have sent WorkflowCompleted(failed) to close the session
+        # Should have sent WorkflowFailed to close the session
         calls = middleware._client.evaluate_event.call_args_list
         last_event = calls[-1][0][0]
-        assert last_event.event_type == "WorkflowCompleted"
+        assert last_event.event_type == "WorkflowFailed"
         assert last_event.status == "failed"
 
 

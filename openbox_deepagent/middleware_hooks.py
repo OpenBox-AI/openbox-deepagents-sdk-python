@@ -145,14 +145,17 @@ async def _enforce_entry_verdict(
 async def _close_stopped_turn(
     mw: OpenBoxMiddleware, turn: dict[str, Any], error: Exception,
 ) -> None:
-    """Best-effort WorkflowCompleted(failed) for a turn stopped before the agent ran.
+    """Best-effort WorkflowFailed for a turn stopped before the agent ran.
 
-    Core may already have closed the session (a HALT does) and reject this
-    event; that must never replace the stop the caller is owed.
+    WorkflowFailed, as the base SDK and the other framework SDKs send for a
+    stopped run: Core records the session as failed/blocked/halted, with the
+    stop's detail, only on WorkflowFailed (a WorkflowCompleted shows it as
+    completed). Core may already have closed the session (a HALT does) and
+    reject this event; that must never replace the stop the caller is owed.
     """
     wf_end = LangChainGovernanceEvent(
         **_base_event_fields(mw, turn),
-        event_type="WorkflowCompleted",
+        event_type="WorkflowFailed",
         activity_id=f"{turn['run_id']}-wf",
         activity_type=mw._config.agent_name or "LangGraphRun",
         status="failed",
@@ -543,7 +546,7 @@ async def handle_before_agent(
     before the next event is sent and before any model or tool call runs:
     BLOCK/HALT/failed guardrails raise, REQUIRE_APPROVAL waits here. A
     rejection, expiry or failed wait raises. When the turn stops after
-    WorkflowStarted went out, a best-effort WorkflowCompleted(failed) closes
+    WorkflowStarted went out, a best-effort WorkflowFailed closes
     it first. Fires once per invoke().
 
     Returns the turn's ids (and the pre-screen) as a state update: every later
