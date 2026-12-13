@@ -27,6 +27,7 @@ from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
     ApprovalTimeoutError,
+    GovernanceBlockedError,
     GovernanceHaltError,
     OpenBoxConfigError,
 )
@@ -239,60 +240,101 @@ def _extract_last_user_message(messages: list[Any]) -> str | None:
 # Helper: extract prompt from LangChain messages
 # ═══════════════════════════════════════════════════════════════════
 
-def _extract_prompt_from_messages(messages: Any) -> str:
-    """Extract human/user message text from a messages list."""
+def _human_texts(messages: Any) -> list[tuple[Any, str]]:
+    """Every human message with text, and its text, in order (one level of
+    nested message lists included)."""
     if not isinstance(messages, (list, tuple)):
-        return ""
-    parts: list[str] = []
-    for msg in messages:
-        # Nested list of messages
-        if isinstance(msg, (list, tuple)):
-            for inner in msg:
-                _append_human_content(inner, parts)
-        else:
-            _append_human_content(msg, parts)
-    return "\n".join(parts)
+        return []
+    flat = [
+        inner
+        for msg in messages
+        for inner in (msg if isinstance(msg, (list, tuple)) else [msg])
+    ]
+    return [
+        (msg, text)
+        for msg in flat
+        if _is_human(msg) and (text := _content_text(_message_content(msg)))
+    ]
 
 
-def _append_human_content(msg: Any, parts: list[str]) -> None:
-    """Append human message content to parts list."""
-    if not _is_human(msg):
-        return
-    text = _content_text(_message_content(msg))
-    if text:
-        parts.append(text)
+def _extract_prompt_from_messages(messages: Any) -> str:
+    """The text of every human message, joined with newlines."""
+    return "\n".join(text for _, text in _human_texts(messages))
 
 
 # ═══════════════════════════════════════════════════════════════════
 # Helper: PII redaction
 # ═══════════════════════════════════════════════════════════════════
 
-def _apply_pii_redaction(messages: list[Any], redacted_input: Any) -> None:
-    """Apply PII redaction to messages in-place from guardrails response."""
-    # Extract redacted text from Core's format: [{"prompt": "..."}] or string
-    redacted_text = None
+def _redacted_text(redacted_input: Any) -> str | None:
+    """Core's redacted prompt: ``[{"prompt": "..."}]``, ``["..."]`` or a string."""
     if isinstance(redacted_input, list) and redacted_input:
         first = redacted_input[0]
         if isinstance(first, dict):
-            redacted_text = first.get("prompt")
-        elif isinstance(first, str):
-            redacted_text = first
-    elif isinstance(redacted_input, str):
-        redacted_text = redacted_input
+            first = first.get("prompt")
+        return first if isinstance(first, str) and first else None
+    return redacted_input if isinstance(redacted_input, str) and redacted_input else None
 
-    if not redacted_text:
+
+def _split_redacted(texts: list[str], redacted: str) -> list[str] | None:
+    """Split the redacted prompt back into one text per human message.
+
+    The prompt was ``"\\n".join(texts)``. When the redaction kept every line
+    break, each message takes back its own number of lines. Otherwise only one
+    message may have changed: the unchanged ones are peeled off both ends and
+    the rest is that message's text. None when neither holds.
+    """
+    lines = redacted.split("\n")
+    if len(lines) == sum(text.count("\n") + 1 for text in texts):
+        pieces, start = [], 0
+        for text in texts:
+            end = start + text.count("\n") + 1
+            pieces.append("\n".join(lines[start:end]))
+            start = end
+        return pieces
+    head, tail, rest = 0, len(texts), redacted
+    while head < tail - 1 and rest.startswith(texts[head] + "\n"):
+        rest = rest[len(texts[head]) + 1:]
+        head += 1
+    while tail > head + 1 and rest.endswith("\n" + texts[tail - 1]):
+        rest = rest[: -len(texts[tail - 1]) - 1]
+        tail -= 1
+    return [*texts[:head], rest, *texts[tail:]] if tail - head == 1 else None
+
+
+def _apply_pii_redaction(messages: list[Any], redacted_input: Any, activity_id: str) -> None:
+    """Write Core's redacted prompt back into the human messages it came from.
+
+    The prompt is every human message's text joined (a checkpointed thread's
+    history included), and Core returns it as ``redacted_input`` for every
+    guarded call, redacted or not. So a message is rewritten only with its own
+    redacted text, and only when that text changed; joined text is never
+    written into one message. When the redacted prompt cannot be split back
+    per message, the call is blocked rather than send the unredacted text.
+    """
+    redacted = _redacted_text(redacted_input)
+    humans = _human_texts(messages)
+    if redacted is None or not humans:
         return
-
-    # Replace the last human message in the list
-    for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
-        if not _is_human(msg):
+    texts = [text for _, text in humans]
+    if redacted == "\n".join(texts):
+        return
+    pieces = _split_redacted(texts, redacted)
+    if pieces is None:
+        raise GovernanceBlockedError(
+            "block",
+            "OpenBox could not map the guardrail's redacted prompt back onto the "
+            "conversation's messages; the model call is blocked so the unredacted "
+            "text is not sent",
+            activity_id,
+        )
+    for (msg, text), piece in zip(humans, pieces, strict=True):
+        if piece == text:
             continue
         if isinstance(msg, dict):
-            msg["content"] = redacted_text
+            msg["content"] = piece
         else:
-            msg.content = redacted_text
-        break
+            msg.content = piece
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -680,7 +722,7 @@ async def handle_wrap_model_call(mw: OpenBoxMiddleware, request: Any, handler: A
 
     # 3. Apply PII redaction to request messages
     if redacted_input is not None:
-        _apply_pii_redaction(request.messages, redacted_input)
+        _apply_pii_redaction(request.messages, redacted_input, activity_id)
 
     # 4. Execute model call with the activity bound for hook governance. A
     #    hook's REQUIRE_APPROVAL waits inside the call (the adapter's approval

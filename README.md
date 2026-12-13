@@ -582,7 +582,7 @@ When `invoke()` is called from a thread that already runs an event loop (a noteb
 
 ### PII redaction with several human messages
 
-A guardrail's redacted prompt is the redacted text of every human message the call sent, and the SDK writes it into the last human message. When an earlier human message carried the PII, the model still receives that earlier message unredacted.
+A model call's prompt is the text of every human message it sends, joined with newlines; on a thread with saved history (a checkpointer) that includes the earlier turns. A guardrail's redacted prompt is split back per message and each message whose text changed is rewritten with its own redacted text, in place (so a checkpointed thread keeps the redacted text). Messages Core did not change are left as they are, and history is never joined into one message. When the redacted prompt cannot be split back (several messages changed and the redaction removed or added line breaks), the model call is blocked with `GovernanceBlockedError` rather than sent unredacted.
 
 ---
 
