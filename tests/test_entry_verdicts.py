@@ -539,3 +539,29 @@ def test_unknown_middleware_option_is_reported(fake_core, make_middleware, caplo
     assert any(
         "unknown middleware options: hitl_config" in r.getMessage() for r in caplog.records
     )
+
+
+def test_approval_decided_in_the_last_poll_interval_is_approved(fake_core, make_middleware):
+    """PROD-1246: an allow that arrives together with "expired" is approved.
+    Core reports the approval's expiry with every answer and the wait wakes
+    exactly at it (here: approved 0.1 s in, expires at 0.4 s, 5 s polls)."""
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    middleware = make_middleware()
+    middleware._config.hitl.poll_interval_ms = 5000  # the default poll interval
+    agent = Agent(middleware)
+    expires = (datetime.now(UTC) + timedelta(seconds=0.4)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    approved_at = time.monotonic() + 0.1
+    fake_core.evaluate = lambda e: (
+        {"verdict": "require_approval", "approval_expiration_time": expires}
+        if _is(e, "SignalReceived") else {"verdict": "allow"}
+    )
+    fake_core.approval = lambda _p: {
+        "verdict": "allow" if time.monotonic() >= approved_at else "require_approval",
+        "approval_expiration_time": expires,
+    }
+
+    _run_bounded(agent)
+
+    assert (agent.model_calls, agent.notes) == (2, ["hi"])
