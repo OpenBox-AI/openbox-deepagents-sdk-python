@@ -130,3 +130,23 @@ def test_redaction_that_cannot_be_mapped_back_blocks_the_call(fake_core, make_mi
 
     assert SeenModel.seen == []
 
+
+
+def test_a_blocked_prompt_keeps_blocking_its_thread(fake_core, make_middleware):
+    """Fail-closed by design: the blocked prompt stays in the saved thread and the
+    pre-screen reads every human message, so a later turn on that thread is
+    blocked too (the model would receive the blocked text again)."""
+    fake_core.evaluate = lambda e: (
+        {"verdict": "block", "reason": "guardrail: banned phrase"}
+        if e["event_type"] == "ActivityStarted" and "SECRET-PLAN" in str(e.get("prompt"))
+        else {"verdict": "allow"}
+    )
+    graph = _threaded_agent(make_middleware(), 1)
+
+    with pytest.raises(GovernanceBlockedError):
+        _turn(graph, "here is the SECRET-PLAN")
+    with pytest.raises(GovernanceBlockedError):
+        _turn(graph, "what is the weather?")
+    _turn(graph, "what is the weather?", thread="fresh")
+
+    assert SeenModel.seen == [["what is the weather?"]]
