@@ -111,7 +111,7 @@ Your graph code is untouched.
 pip install openbox-deepagent-sdk-python
 ```
 
-**Requirements:** Python 3.11+, `openbox-langgraph-sdk-python >= 1.3.0`, `openbox-sdk-python >= 1.4.1`, `langchain >= 0.3.0`, `langgraph >= 0.2`
+**Requirements:** Python 3.11+, `openbox-langgraph-sdk-python >= 1.3.0`, `openbox-sdk-python >= 1.5.0`, `langchain >= 0.3.0`, `langgraph >= 0.2`
 
 ---
 
