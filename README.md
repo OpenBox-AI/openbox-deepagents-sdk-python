@@ -178,7 +178,7 @@ asyncio.run(main())
 
 ## Configuration reference
 
-`create_openbox_middleware()` accepts the following keyword arguments:
+`create_openbox_middleware()` accepts the following keyword arguments (an unknown one is ignored with a warning):
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -201,6 +201,7 @@ asyncio.run(main())
 | `tool_type_map` | `dict[str, str]` | `{}` | Map tool names to semantic types for classification |
 | `skip_tool_types` | `set[str]` | `set()` | Tool names to skip governance for entirely, including the HTTP, database and file calls they make |
 | `sqlalchemy_engine` | `Engine` | `None` | Accepted for compatibility; no longer needed (see [Database governance](#database-governance)) |
+| `hitl` | `dict \| HITLConfig` | `None` | Approval waits: `poll_interval_ms` (default `5000`), `max_wait_ms` (optional hard cap; ends the wait fail-closed), `enabled` (default `True`; `False` rejects every `REQUIRE_APPROVAL` without waiting) |
 
 ---
 

@@ -72,6 +72,8 @@ class OpenBoxMiddlewareOptions:
     send_llm_end_event: bool = True
     send_tool_start_event: bool = True
     send_tool_end_event: bool = True
+    # HITLConfig or a dict of its fields (poll_interval_ms, max_wait_ms, enabled).
+    hitl: Any = None
 
 
 class OpenBoxTurnState(AgentState):
@@ -182,6 +184,7 @@ class OpenBoxMiddleware(AgentMiddleware):
             "agent_name": opts.agent_name,
             "task_queue": opts.task_queue,
             "tool_type_map": opts.tool_type_map or {},
+            "hitl": opts.hitl,
         })
 
         # Governance client

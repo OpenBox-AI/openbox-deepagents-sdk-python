@@ -483,3 +483,59 @@ def test_wait_ends_at_the_approvals_expiry(fake_core, make_middleware, gate):
         asyncio.run(run())
 
     assert agent.notes == []
+
+
+# ── hitl options reach the approval waits ─────────────────────────
+
+def _pending_entry_for_an_hour(fake_core):
+    from datetime import UTC, datetime, timedelta
+
+    expires = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    pending = {"verdict": "require_approval", "approval_expiration_time": expires}
+    fake_core.evaluate = lambda e: pending if _is(e, "SignalReceived") else {"verdict": "allow"}
+    fake_core.approval = lambda _p: PENDING
+
+
+def _run_bounded(agent, seconds=5):
+    async def run():
+        return await asyncio.wait_for(agent.graph.ainvoke(
+            {"messages": [HumanMessage("please send a note")]},
+            {"configurable": {"thread_id": "hitl"}},
+        ), seconds)
+
+    return asyncio.run(run())
+
+
+def test_hitl_max_wait_ms_caps_the_approval_wait(fake_core, make_middleware):
+    """Before, ``hitl`` was dropped silently: the cap never applied and a pending
+    approval waited for its full hour."""
+    from openbox_langgraph.errors import ApprovalTimeoutError
+
+    agent = Agent(make_middleware(hitl={"max_wait_ms": 300}))
+    _pending_entry_for_an_hour(fake_core)
+
+    with pytest.raises(GovernanceHaltError) as caught:
+        _run_bounded(agent)
+
+    assert isinstance(caught.value.__cause__, ApprovalTimeoutError)
+    assert agent.ran_nothing()
+
+
+def test_hitl_disabled_rejects_an_approval_without_waiting(fake_core, make_middleware):
+    agent = Agent(make_middleware(hitl={"enabled": False}))
+    _pending_entry_for_an_hour(fake_core)
+
+    with pytest.raises(GovernanceHaltError, match="HITL is disabled"):
+        _run_bounded(agent)
+
+    assert agent.ran_nothing()
+    assert fake_core.polls == []
+
+
+def test_unknown_middleware_option_is_reported(fake_core, make_middleware, caplog):
+    with caplog.at_level(logging.WARNING):
+        make_middleware(hitl_config={"max_wait_ms": 300})
+
+    assert any(
+        "unknown middleware options: hitl_config" in r.getMessage() for r in caplog.records
+    )

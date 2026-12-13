@@ -18,9 +18,12 @@ Usage:
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any
 
 from openbox_deepagent.middleware import OpenBoxMiddleware, OpenBoxMiddlewareOptions
+
+_logger = logging.getLogger(__name__)
 
 
 def create_openbox_middleware(
@@ -54,7 +57,9 @@ def create_openbox_middleware(
         sqlalchemy_engine: Accepted for compatibility; no longer needed. DB hook
             governance listens on every SQLAlchemy ``Engine``, including engines
             created before the middleware (e.g. ``SQLDatabase.from_uri()``).
-        **kwargs: Additional keyword arguments forwarded to ``OpenBoxMiddlewareOptions``.
+        **kwargs: Additional keyword arguments forwarded to ``OpenBoxMiddlewareOptions``
+            (e.g. ``hitl={"poll_interval_ms": 2000, "max_wait_ms": 600000}``). An
+            unknown name is ignored with a WARNING.
 
     Returns:
         A configured ``OpenBoxMiddleware`` ready for injection into create_deep_agent.
@@ -70,6 +75,9 @@ def create_openbox_middleware(
     )
 
     valid_fields = {f.name for f in dataclasses.fields(OpenBoxMiddlewareOptions)}
+    unknown = sorted(set(kwargs) - valid_fields)
+    if unknown:
+        _logger.warning("[OpenBox] ignoring unknown middleware options: %s", ", ".join(unknown))
     options = OpenBoxMiddlewareOptions(
         agent_name=agent_name,
         governance_timeout=governance_timeout,
